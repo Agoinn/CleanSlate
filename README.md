@@ -2,6 +2,10 @@
 
 面向准备换电脑、转卖或回收旧电脑的用户，防止仅通过普通删除或“快速重置”后，被 Recuva / DiskGenius / R-Studio 等数据恢复软件找回隐私信息。
 
+## 直接下载运行（无需 Python）
+
+**[下载 CleanSlate.exe（v1.0.0）](https://github.com/Agoinn/CleanSlate/releases/download/v1.0.0/CleanSlate.exe)** — 双击即可运行的单文件可执行程序（约 11 MB，Windows 10/11 x64）。
+
 ## 核心功能
 
 1. **一站式换机清理**：
