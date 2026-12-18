@@ -1,0 +1,4 @@
+# CleanSlate - Windows 换机防恢复安全擦除工具
+# 运行本体与单元测试仅需 Python 3.10+ 标准库（tkinter / ctypes / unittest），无需安装第三方运行库。
+# 如需打包为单文件 .exe，可按需安装：
+# pyinstaller>=6.0.0
