@@ -29,6 +29,8 @@ class DriveInfo:
     media_type: str = "Unknown"  # SSD / HDD / Unknown
     bus_type: str = "Unknown"  # NVMe / SATA / USB / Unknown
     bitlocker_status: str = "Unknown"  # On / Off / Encrypting / Unknown
+    disk_model: str = "Unknown"
+    serial_number: str = "Unknown"
 
     @property
     def used_bytes(self) -> int:
@@ -112,11 +114,15 @@ foreach ($p in $parts) {
     $media = if ($pd -and $pd.MediaType) { [string]$pd.MediaType } else { 'Unknown' }
     $bus = if ($pd -and $pd.BusType) { [string]$pd.BusType } else { 'Unknown' }
     if ($media -eq 'Unspecified' -and $bus -eq 'NVMe') { $media = 'SSD' }
+    $model = if ($pd -and $pd.FriendlyName) { ([string]$pd.FriendlyName).Trim() } else { 'Unknown' }
+    $serial = if ($pd -and $pd.SerialNumber) { ([string]$pd.SerialNumber).Trim() } else { 'Unknown' }
     $blStatus = if ($blMap.ContainsKey($letter)) { $blMap[$letter] } else { 'Unknown' }
     $result[$letter] = @{
         MediaType = $media
         BusType = $bus
         BitLocker = $blStatus
+        Model = $model
+        Serial = $serial
     }
 }
 $result | ConvertTo-Json -Compress
@@ -198,6 +204,8 @@ def list_drives(include_removable: bool = False) -> list[DriveInfo]:
                 media_type=media_raw,
                 bus_type=meta.get("BusType", "Unknown"),
                 bitlocker_status=meta.get("BitLocker", "Unknown"),
+                disk_model=meta.get("Model", "Unknown") or "Unknown",
+                serial_number=meta.get("Serial", "Unknown") or "Unknown",
             )
         )
 

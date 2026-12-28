@@ -1,4 +1,4 @@
-"""Windows 11 风格现代化深色主题配置与高 DPI 适配。"""
+"""现代简约浅色主题配置（Nordic Studio 风格）与 Windows 高 DPI 适配。"""
 
 from __future__ import annotations
 
@@ -8,26 +8,35 @@ import tkinter as tk
 from tkinter import ttk
 
 COLORS = {
-    "bg": "#0F172A",           # 深蓝灰主背景
-    "surface": "#1E293B",      # 卡片背景
-    "surface_alt": "#263349",  # 悬浮/次级卡片
-    "border": "#334155",       # 分割线
-    "text": "#F8FAFC",         # 主文本
-    "text_muted": "#94A3B8",   # 辅助说明文本
-    "accent": "#0EA5E9",       # 主强调色
-    "accent_hover": "#38BDF8",
-    "success": "#22C55E",
-    "warning": "#F59E0B",
-    "danger": "#EF4444",
-    "danger_hover": "#F87171",
-    "badge_bg": "#0F2942",
+    "bg": "#F4F6F9",            # 柔和工作区底色
+    "sidebar": "#FFFFFF",       # 侧边导航栏纯白
+    "card": "#FFFFFF",          # 卡片纯白
+    "card_subtle": "#F8FAFC",   # 卡片内部次级底色
+    "card_hover": "#F1F5F9",    # 行悬停底色
+    "border": "#E2E8F0",        # 1px 细分割线
+    "border_strong": "#CBD5E1",
+    "text": "#0F172A",          # 主文字（深墨色）
+    "text_secondary": "#475569",
+    "text_muted": "#94A3B8",    # 辅助说明
+    "primary": "#2563EB",       # 品牌主色（钴蓝）
+    "primary_hover": "#1D4ED8",
+    "primary_soft": "#EFF6FF",
+    "danger": "#DC2626",        # 危险/粉碎（克制深红）
+    "danger_hover": "#B91C1C",
+    "danger_soft": "#FEF2F2",
+    "success": "#059669",       # 安全/校验通过（翡翠绿）
+    "success_soft": "#ECFDF5",
+    "warning": "#D97706",       # 提示/警告（琥珀）
+    "warning_soft": "#FFFBEB",
+    "disabled_bg": "#E2E8F0",
+    "disabled_fg": "#94A3B8",
 }
 
 FONT_FAMILY = "Microsoft YaHei UI" if os.name == "nt" else "Sans"
 
 
 def enable_high_dpi() -> None:
-    """开启 Windows 高 DPI 缩放感知，防止界面模糊。"""
+    """开启 Windows 高 DPI 缩放感知，确保字体与矢量组件锐利清晰。"""
     if os.name != "nt":
         return
     try:
@@ -40,8 +49,21 @@ def enable_high_dpi() -> None:
 
 
 def apply_theme(root: tk.Tk) -> ttk.Style:
-    """配置全局 ttk 现代深色主题。"""
+    """配置极简滚动条与基础窗口样式。"""
     root.configure(bg=COLORS["bg"])
+
+    # Windows 11 标题栏颜色微调（浅色沉浸 + 柔和边框）
+    if os.name == "nt":
+        try:
+            hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+            # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 -> 0 (light mode)
+            val = ctypes.c_int(0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 20, ctypes.byref(val), ctypes.sizeof(val)
+            )
+        except Exception:
+            pass
+
     style = ttk.Style(root)
     try:
         style.theme_use("clam")
@@ -55,130 +77,32 @@ def apply_theme(root: tk.Tk) -> ttk.Style:
         font=(FONT_FAMILY, 10),
     )
     style.configure("TFrame", background=COLORS["bg"])
-    style.configure("Card.TFrame", background=COLORS["surface"], relief="flat")
-    style.configure(
-        "TLabel",
-        background=COLORS["bg"],
-        foreground=COLORS["text"],
-        font=(FONT_FAMILY, 10),
-    )
-    style.configure(
-        "Card.TLabel",
-        background=COLORS["surface"],
-        foreground=COLORS["text"],
-        font=(FONT_FAMILY, 10),
-    )
-    style.configure(
-        "Muted.TLabel",
-        background=COLORS["surface"],
-        foreground=COLORS["text_muted"],
-        font=(FONT_FAMILY, 9),
-    )
-    style.configure(
-        "Title.TLabel",
-        background=COLORS["bg"],
-        foreground=COLORS["text"],
-        font=(FONT_FAMILY, 15, "bold"),
-    )
-    style.configure(
-        "CardTitle.TLabel",
-        background=COLORS["surface"],
-        foreground=COLORS["text"],
-        font=(FONT_FAMILY, 11, "bold"),
-    )
 
-    # Notebook 标签页样式
+    # 极简无箭头细滚动条
+    style.layout(
+        "Clean.Vertical.TScrollbar",
+        [
+            (
+                "Vertical.Scrollbar.trough",
+                {
+                    "sticky": "ns",
+                    "children": [
+                        ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})
+                    ],
+                },
+            )
+        ],
+    )
     style.configure(
-        "TNotebook",
-        background=COLORS["bg"],
+        "Clean.Vertical.TScrollbar",
+        troughcolor=COLORS["bg"],
+        background="#CBD5E1",
         borderwidth=0,
-        tabmargins=[0, 4, 0, 0],
-    )
-    style.configure(
-        "TNotebook.Tab",
-        background=COLORS["surface"],
-        foreground=COLORS["text_muted"],
-        padding=[16, 9],
-        borderwidth=0,
-        font=(FONT_FAMILY, 10, "bold"),
+        relief="flat",
+        width=8,
     )
     style.map(
-        "TNotebook.Tab",
-        background=[("selected", COLORS["accent"]), ("active", COLORS["surface_alt"])],
-        foreground=[("selected", "#FFFFFF"), ("active", COLORS["text"])],
+        "Clean.Vertical.TScrollbar",
+        background=[("active", "#94A3B8")],
     )
-
-    # 按钮样式
-    style.configure(
-        "Accent.TButton",
-        background=COLORS["accent"],
-        foreground="#FFFFFF",
-        borderwidth=0,
-        padding=[16, 9],
-        font=(FONT_FAMILY, 10, "bold"),
-    )
-    style.map(
-        "Accent.TButton",
-        background=[("active", COLORS["accent_hover"]), ("disabled", "#334155")],
-        foreground=[("disabled", "#64748B")],
-    )
-
-    style.configure(
-        "Danger.TButton",
-        background=COLORS["danger"],
-        foreground="#FFFFFF",
-        borderwidth=0,
-        padding=[16, 9],
-        font=(FONT_FAMILY, 10, "bold"),
-    )
-    style.map(
-        "Danger.TButton",
-        background=[("active", COLORS["danger_hover"]), ("disabled", "#334155")],
-        foreground=[("disabled", "#64748B")],
-    )
-
-    style.configure(
-        "Secondary.TButton",
-        background=COLORS["surface_alt"],
-        foreground=COLORS["text"],
-        borderwidth=1,
-        padding=[12, 7],
-        font=(FONT_FAMILY, 9),
-    )
-    style.map(
-        "Secondary.TButton",
-        background=[("active", "#334155")],
-    )
-
-    # Checkbutton & Radiobutton
-    style.configure(
-        "Card.TCheckbutton",
-        background=COLORS["surface"],
-        foreground=COLORS["text"],
-        font=(FONT_FAMILY, 10),
-    )
-    style.map(
-        "Card.TCheckbutton",
-        background=[("active", COLORS["surface"])],
-    )
-    style.configure(
-        "Card.TRadiobutton",
-        background=COLORS["surface"],
-        foreground=COLORS["text"],
-        font=(FONT_FAMILY, 10),
-    )
-    style.map(
-        "Card.TRadiobutton",
-        background=[("active", COLORS["surface"])],
-    )
-
-    # Progressbar
-    style.configure(
-        "Accent.Horizontal.TProgressbar",
-        troughcolor=COLORS["surface_alt"],
-        background=COLORS["accent"],
-        borderwidth=0,
-        thickness=12,
-    )
-
     return style

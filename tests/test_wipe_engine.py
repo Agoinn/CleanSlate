@@ -14,6 +14,8 @@ from unittest.mock import patch
 from cleanslate.wipe_engine import (
     WipeCancelledError,
     WipeMethod,
+    enumerate_ntfs_streams,
+    is_multipass_ssd_warning,
     scrub_mft_entries,
     shred_file,
     shred_paths,
@@ -25,7 +27,12 @@ _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
 
 class TestWipeEngine(unittest.TestCase):
     def test_shred_file_overwrites_and_removes_readonly(self) -> None:
-        for method in (WipeMethod.ZERO, WipeMethod.RANDOM, WipeMethod.DOD_3PASS):
+        for method in (
+            WipeMethod.ZERO,
+            WipeMethod.RANDOM,
+            WipeMethod.DOD_3PASS,
+            WipeMethod.SCHNEIER_7PASS,
+        ):
             with self.subTest(method=method):
                 with tempfile.TemporaryDirectory() as td:
                     tmp_path = Path(td)
@@ -95,6 +102,8 @@ class TestWipeEngine(unittest.TestCase):
                 )
 
             self.assertTrue(res.success)
+            self.assertTrue(res.verified)
+            self.assertEqual(res.mft_scrubbed, 25)
             self.assertEqual(list(tmp_path.iterdir()), [])
             self.assertTrue(any(p.percent == 100.0 for p in progress_events))
 
@@ -125,6 +134,28 @@ class TestWipeEngine(unittest.TestCase):
                     )
 
             self.assertEqual(list(tmp_path.iterdir()), [])
+
+    def test_ssd_multipass_warning_and_ntfs_ads_shred(self) -> None:
+        self.assertIsNone(is_multipass_ssd_warning(True, WipeMethod.ZERO))
+        self.assertIsNotNone(is_multipass_ssd_warning(True, WipeMethod.DOD_3PASS))
+        self.assertIsNotNone(is_multipass_ssd_warning(True, WipeMethod.SCHNEIER_7PASS))
+        self.assertIsNone(is_multipass_ssd_warning(False, WipeMethod.SCHNEIER_7PASS))
+
+        if os.name != "nt":
+            return
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            fp = tmp_path / "downloaded.txt"
+            fp.write_text("main payload", encoding="utf-8")
+            ads = Path(f"{fp}:Zone.Identifier")
+            try:
+                ads.write_text("[ZoneTransfer]\nZoneId=3\n", encoding="utf-8")
+            except OSError:
+                return
+            streams = enumerate_ntfs_streams(fp)
+            self.assertTrue(any("Zone.Identifier" in s for s in streams))
+            shred_file(fp, method=WipeMethod.ZERO)
+            self.assertFalse(fp.exists())
 
 
 if __name__ == "__main__":

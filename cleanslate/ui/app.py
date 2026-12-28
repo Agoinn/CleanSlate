@@ -1,10 +1,10 @@
-"""CleanSlate 桌面图形主界面。
+"""CleanSlate 极简现代桌面图形界面。
 
-包含四个核心功能区：
-1. 一站式换机清理（隐私痕迹扫描粉碎 + 系统级防恢复加固）
-2. 重置后防恢复深擦（仅覆写空闲空间/MFT 残留/SSD TRIM，不删现有系统文件）
-3. 文件/文件夹强力粉碎机（自定义拖拽/选择路径彻底抹除）
-4. 系统重置与换机体检（BitLocker/卷影副本/休眠/页面文件审计与 Windows 重置指引）
+采用左侧导航栏 + 单焦距卡片工作区 + 可折叠状态日志抽屉设计：
+1. 换机清理：隐私痕迹扫描、系统级加固开关与一键安全粉碎
+2. 防恢复深擦：仅覆写空闲空间 / MFT 残留 / SSD TRIM，不触碰现有文件
+3. 文件粉碎：自定义文件/目录强力销毁与资源管理器右键菜单集成
+4. 体检与证书：整机防恢复状态检查、Windows 重置联动与 SHA-256 审计证书导出
 """
 
 from __future__ import annotations
@@ -17,6 +17,12 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
 from .. import __app_name__, __version__
+from ..audit_report import ErasureReport
+from ..context_menu import (
+    install_context_menu,
+    is_context_menu_installed,
+    uninstall_context_menu,
+)
 from ..disk_info import DriveInfo, format_bytes, list_drives
 from ..privacy_scanner import (
     PrivacyItem,
@@ -25,622 +31,825 @@ from ..privacy_scanner import (
 )
 from ..safety import is_admin, is_protected_path, relaunch_as_admin
 from ..system_reset import (
-    get_reset_and_post_wipe_guide,
     open_windows_recovery_settings,
     run_presale_audit,
 )
 from ..wipe_engine import (
-    WIPE_METHOD_LABELS,
     WipeCancelledError,
     WipeMethod,
     WipeProgress,
+    clean_explorer_mru_traces,
     delete_shadow_copies,
     disable_hibernation,
     empty_recycle_bin,
     enable_clear_pagefile_at_shutdown,
     flush_dns_and_clipboard,
+    is_multipass_ssd_warning,
     purge_usn_journal,
     shred_paths,
     wipe_free_space,
 )
 from .theme import COLORS, FONT_FAMILY, apply_theme, enable_high_dpi
+from .widgets import (
+    DiskSpaceBar,
+    ModernCheck,
+    ModernProgressBar,
+    PillButton,
+    SegmentedControl,
+    ToggleSwitch,
+)
+
+_METHOD_SHORT_OPTIONS: list[tuple[str, str]] = [
+    (WipeMethod.ZERO.value, "极速清零 (推荐)"),
+    (WipeMethod.RANDOM.value, "高熵随机"),
+    (WipeMethod.DOD_3PASS.value, "DoD 3轮"),
+    (WipeMethod.SCHNEIER_7PASS.value, "Schneier 7轮"),
+]
 
 
-class ScrollableFrame(ttk.Frame):
-    """支持鼠标滚轮与自适应宽度的垂直滚动容器。"""
+class CleanScrollArea(tk.Frame):
+    """极简无边框垂直滚动区域。"""
 
     def __init__(self, master: tk.Misc, bg: str = COLORS["bg"]) -> None:
-        super().__init__(master)
+        super().__init__(master, bg=bg)
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, borderwidth=0)
-        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.inner = ttk.Frame(self.canvas)
-        self._window_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.scrollbar = ttk.Scrollbar(
+            self, orient="vertical", command=self.canvas.yview, style="Clean.Vertical.TScrollbar"
+        )
+        self.inner = tk.Frame(self.canvas, bg=bg)
+        self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
 
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.scrollbar.pack(side="right", fill="y")
+        self.scrollbar.pack(side="right", fill="y", padx=(4, 0))
 
-        self.inner.bind("<Configure>", self._on_inner_configure)
-        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.inner.bind("<Configure>", self._on_inner_cfg)
+        self.canvas.bind("<Configure>", self._on_canvas_cfg)
         self.canvas.bind("<Enter>", self._bind_wheel)
         self.canvas.bind("<Leave>", self._unbind_wheel)
 
-    def _on_inner_configure(self, _event: tk.Event) -> None:
+    def _on_inner_cfg(self, _e: tk.Event) -> None:
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
-    def _on_canvas_configure(self, event: tk.Event) -> None:
-        self.canvas.itemconfigure(self._window_id, width=event.width)
+    def _on_canvas_cfg(self, e: tk.Event) -> None:
+        self.canvas.itemconfigure(self._win_id, width=e.width)
 
-    def _on_mousewheel(self, event: tk.Event) -> None:
-        delta = int(-1 * (event.delta / 120)) if event.delta else 0
+    def _on_wheel(self, e: tk.Event) -> None:
+        delta = int(-1 * (e.delta / 120)) if e.delta else 0
         if delta:
             self.canvas.yview_scroll(delta, "units")
 
-    def _bind_wheel(self, _event: tk.Event) -> None:
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+    def _bind_wheel(self, _e: tk.Event) -> None:
+        self.canvas.bind_all("<MouseWheel>", self._on_wheel)
 
-    def _unbind_wheel(self, _event: tk.Event) -> None:
+    def _unbind_wheel(self, _e: tk.Event) -> None:
         self.canvas.unbind_all("<MouseWheel>")
 
 
 class CleanSlateApp:
-    """CleanSlate 主窗口控制器。"""
+    """CleanSlate 极简主窗口控制器。"""
 
-    def __init__(self) -> None:
+    def __init__(self, initial_shred_paths: list[Path] | None = None) -> None:
         enable_high_dpi()
         self.root = tk.Tk()
-        self.root.title(f"{__app_name__} v{__version__} - 换机防数据恢复安全擦除工具")
-        self.root.geometry("1040x760")
-        self.root.minsize(920, 660)
+        self.root.title(f"{__app_name__} · 换机防数据恢复")
+        self.root.geometry("1080x740")
+        self.root.minsize(920, 640)
         apply_theme(self.root)
 
         self._ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self._cancel_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
         self._is_busy = False
+        self._log_visible = False
+        self._report = ErasureReport()
+        self._report_lock = threading.Lock()
 
-        # 状态数据
+        # 数据状态
         self._privacy_items: list[PrivacyItem] = []
         self._privacy_vars: dict[str, tk.BooleanVar] = {}
         self._drives: list[DriveInfo] = []
         self._drive_vars: dict[str, tk.BooleanVar] = {}
         self._shred_targets: list[Path] = []
+        self._active_nav = "one_stop"
+        self._nav_widgets: dict[str, tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = {}
+        self._pages: dict[str, tk.Frame] = {}
 
-        self._build_layout()
+        self._build_shell()
         self._refresh_privacy_scan()
         self._refresh_drives()
         self._refresh_audit()
+
+        if initial_shred_paths:
+            self._load_initial_shred_paths(initial_shred_paths)
+
         self.root.after(80, self._poll_ui_queue)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------
-    # 布局构建
+    # 整体外壳（左侧边栏 + 右侧主舞台 + 底部极简状态条）
     # ------------------------------------------------------------------
-    def _build_layout(self) -> None:
-        # 顶部标题与权限栏
-        header = tk.Frame(self.root, bg=COLORS["bg"], padx=20, pady=14)
-        header.pack(fill="x")
+    def _build_shell(self) -> None:
+        root_row = tk.Frame(self.root, bg=COLORS["bg"])
+        root_row.pack(fill="both", expand=True)
 
-        title_box = tk.Frame(header, bg=COLORS["bg"])
-        title_box.pack(side="left", fill="x", expand=True)
+        # 1. 左侧纯白导航栏
+        sidebar = tk.Frame(root_row, bg=COLORS["sidebar"], width=224)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+
+        # 1px 右分割线
+        tk.Frame(root_row, bg=COLORS["border"], width=1).pack(side="left", fill="y")
+
+        # 品牌标识区
+        brand = tk.Frame(sidebar, bg=COLORS["sidebar"], padx=20, pady=24)
+        brand.pack(fill="x")
+        brand_top = tk.Frame(brand, bg=COLORS["sidebar"])
+        brand_top.pack(fill="x")
         tk.Label(
-            title_box,
-            text=f"🛡 {__app_name__}",
-            bg=COLORS["bg"],
+            brand_top,
+            text="🛡",
+            bg=COLORS["primary_soft"],
+            fg=COLORS["primary"],
+            font=(FONT_FAMILY, 14),
+            padx=8,
+            pady=4,
+        ).pack(side="left")
+        brand_txt = tk.Frame(brand_top, bg=COLORS["sidebar"], padx=10)
+        brand_txt.pack(side="left")
+        tk.Label(
+            brand_txt,
+            text="CleanSlate",
+            bg=COLORS["sidebar"],
             fg=COLORS["text"],
-            font=(FONT_FAMILY, 16, "bold"),
+            font=(FONT_FAMILY, 13, "bold"),
         ).pack(anchor="w")
         tk.Label(
-            title_box,
-            text="专为换机/转卖旧电脑打造：彻底清除隐私痕迹、卷影副本与空闲扇区残留，防止技术恢复",
-            bg=COLORS["bg"],
+            brand_txt,
+            text=f"净盘护卫 v{__version__}",
+            bg=COLORS["sidebar"],
             fg=COLORS["text_muted"],
-            font=(FONT_FAMILY, 9),
-        ).pack(anchor="w", pady=(2, 0))
+            font=(FONT_FAMILY, 8),
+        ).pack(anchor="w")
 
-        right_box = tk.Frame(header, bg=COLORS["bg"])
-        right_box.pack(side="right")
+        # 导航菜单项
+        nav_wrap = tk.Frame(sidebar, bg=COLORS["sidebar"], padx=12)
+        nav_wrap.pack(fill="x", pady=(4, 0))
+
+        nav_defs = [
+            ("one_stop", "✦  换机清理", "隐私粉碎与系统加固"),
+            ("post_reset", "◈  防恢复深擦", "重置后擦除空闲空间"),
+            ("shredder", "✕  文件粉碎机", "定向彻底销毁文件"),
+            ("audit", "✓  体检与证书", "状态审计与重置指引"),
+        ]
+        for key, title, sub in nav_defs:
+            self._create_nav_item(nav_wrap, key, title, sub)
+
+        # 侧边栏底部：权限状态 + 导出证书
+        sb_footer = tk.Frame(sidebar, bg=COLORS["sidebar"], padx=16, pady=18)
+        sb_footer.pack(side="bottom", fill="x")
 
         admin_ok = is_admin()
-        badge_bg = "#14532D" if admin_ok else "#78350F"
-        badge_fg = "#86EFAC" if admin_ok else "#FDE68A"
-        badge_text = "✓ 已获取管理员权限" if admin_ok else "⚠ 普通用户权限（部分底层清理受限）"
-        tk.Label(
-            right_box,
-            text=badge_text,
-            bg=badge_bg,
-            fg=badge_fg,
-            padx=10,
-            pady=5,
-            font=(FONT_FAMILY, 9, "bold"),
-        ).pack(side="left", padx=(0, 8))
-
-        if not admin_ok:
-            ttk.Button(
-                right_box,
-                text="以管理员身份重启",
-                style="Secondary.TButton",
+        if admin_ok:
+            pill = tk.Label(
+                sb_footer,
+                text="● 管理员权限已就绪",
+                bg=COLORS["success_soft"],
+                fg=COLORS["success"],
+                font=(FONT_FAMILY, 9, "bold"),
+                pady=7,
+            )
+            pill.pack(fill="x", pady=(0, 8))
+        else:
+            PillButton(
+                sb_footer,
+                text="⚠ 获取管理员权限",
+                variant="secondary",
+                width=190,
+                height=34,
+                font_size=9,
                 command=self._elevate_self,
-            ).pack(side="left")
+                bg_parent=COLORS["sidebar"],
+            ).pack(fill="x", pady=(0, 8))
 
-        # 主体标签页
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        PillButton(
+            sb_footer,
+            text="导出审计证书",
+            variant="ghost",
+            width=190,
+            height=34,
+            font_size=9,
+            bold=False,
+            command=self._export_report_dialog,
+            bg_parent=COLORS["sidebar"],
+        ).pack(fill="x")
 
-        self.tab_one_stop = ttk.Frame(self.notebook)
-        self.tab_post_reset = ttk.Frame(self.notebook)
-        self.tab_shredder = ttk.Frame(self.notebook)
-        self.tab_reset_guide = ttk.Frame(self.notebook)
+        # 2. 右侧工作区 + 底部状态条
+        right_col = tk.Frame(root_row, bg=COLORS["bg"])
+        right_col.pack(side="left", fill="both", expand=True)
 
-        self.notebook.add(self.tab_one_stop, text=" 1. 一站式换机清理 ")
-        self.notebook.add(self.tab_post_reset, text=" 2. 重置后防恢复深擦 ")
-        self.notebook.add(self.tab_shredder, text=" 3. 文件强力粉碎机 ")
-        self.notebook.add(self.tab_reset_guide, text=" 4. 换机体检与系统重置 ")
+        self.stage = tk.Frame(right_col, bg=COLORS["bg"])
+        self.stage.pack(fill="both", expand=True)
 
-        self._build_tab_one_stop()
-        self._build_tab_post_reset()
-        self._build_tab_shredder()
-        self._build_tab_reset_guide()
+        # 构建四个独立页面
+        self._pages["one_stop"] = self._build_page_one_stop(self.stage)
+        self._pages["post_reset"] = self._build_page_post_reset(self.stage)
+        self._pages["shredder"] = self._build_page_shredder(self.stage)
+        self._pages["audit"] = self._build_page_audit(self.stage)
 
-        # 底部全局进度条与操作日志面板
-        footer = tk.Frame(
-            self.root,
-            bg=COLORS["surface"],
-            padx=16,
-            pady=10,
-            highlightbackground=COLORS["border"],
-            highlightthickness=1,
-        )
-        footer.pack(fill="x", padx=16, pady=(0, 14))
+        self._switch_page("one_stop")
 
-        prog_top = tk.Frame(footer, bg=COLORS["surface"])
-        prog_top.pack(fill="x")
+        # 3. 底部极简状态条 + 可折叠详情日志
+        tk.Frame(right_col, bg=COLORS["border"], height=1).pack(fill="x")
+        self.status_bar = tk.Frame(right_col, bg=COLORS["sidebar"], padx=24, pady=10)
+        self.status_bar.pack(fill="x")
 
         self.lbl_phase = tk.Label(
-            prog_top,
-            text="就绪：请选择上方模式并核对清理项目",
-            bg=COLORS["surface"],
-            fg=COLORS["text"],
-            font=(FONT_FAMILY, 10, "bold"),
+            self.status_bar,
+            text="就绪",
+            bg=COLORS["sidebar"],
+            fg=COLORS["text_secondary"],
+            font=(FONT_FAMILY, 9, "bold"),
+            anchor="w",
         )
         self.lbl_phase.pack(side="left")
 
         self.lbl_metrics = tk.Label(
-            prog_top,
+            self.status_bar,
             text="",
-            bg=COLORS["surface"],
-            fg=COLORS["accent_hover"],
+            bg=COLORS["sidebar"],
+            fg=COLORS["primary"],
             font=(FONT_FAMILY, 9),
+            padx=12,
         )
-        self.lbl_metrics.pack(side="right")
+        self.lbl_metrics.pack(side="left")
 
-        prog_mid = tk.Frame(footer, bg=COLORS["surface"])
-        prog_mid.pack(fill="x", pady=(6, 6))
-
-        self.progress_var = tk.DoubleVar(value=0.0)
-        self.progressbar = ttk.Progressbar(
-            prog_mid,
-            variable=self.progress_var,
-            maximum=100.0,
-            style="Accent.Horizontal.TProgressbar",
+        self.btn_log_toggle = PillButton(
+            self.status_bar,
+            text="详情日志 ▾",
+            variant="ghost",
+            width=92,
+            height=30,
+            font_size=9,
+            bold=False,
+            command=self._toggle_log_drawer,
+            bg_parent=COLORS["sidebar"],
         )
-        self.progressbar.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.btn_log_toggle.pack(side="right", padx=(6, 0))
 
-        self.btn_cancel = ttk.Button(
-            prog_mid,
-            text="取消当前任务",
-            style="Danger.TButton",
+        self.btn_cancel = PillButton(
+            self.status_bar,
+            text="取消任务",
+            variant="danger",
+            width=88,
+            height=30,
+            font_size=9,
             command=self._cancel_current_task,
-            state="disabled",
+            bg_parent=COLORS["sidebar"],
         )
-        self.btn_cancel.pack(side="right")
+        self.btn_cancel.configure_state("disabled")
+        self.btn_cancel.pack(side="right", padx=(10, 0))
 
+        self.progressbar = ModernProgressBar(
+            self.status_bar, height=8, bg_parent=COLORS["sidebar"]
+        )
+        self.progressbar.pack(side="right", fill="x", expand=True, padx=(16, 8))
+
+        # 折叠日志抽屉（默认隐藏）
+        self.log_drawer = tk.Frame(right_col, bg=COLORS["card_subtle"], padx=24, pady=8)
         self.log_text = tk.Text(
-            footer,
-            height=4,
-            bg="#0B1220",
-            fg="#CBD5E1",
-            insertbackground=COLORS["text"],
+            self.log_drawer,
+            height=6,
+            bg=COLORS["card_subtle"],
+            fg=COLORS["text_secondary"],
             relief="flat",
+            borderwidth=0,
             font=("Consolas", 9),
             state="disabled",
         )
         self.log_text.pack(fill="x")
 
-    # ------------------------------------------------------------------
-    # Tab 1: 一站式换机清理
-    # ------------------------------------------------------------------
-    def _build_tab_one_stop(self) -> None:
-        container = tk.Frame(self.tab_one_stop, bg=COLORS["bg"], padx=8, pady=8)
-        container.pack(fill="both", expand=True)
+    def _create_nav_item(self, parent: tk.Misc, key: str, title: str, sub: str) -> None:
+        wrap = tk.Frame(parent, bg=COLORS["sidebar"], cursor="hand2")
+        wrap.pack(fill="x", pady=3)
 
-        # 左侧：隐私扫描列表
-        left = tk.Frame(container, bg=COLORS["surface"], padx=12, pady=12)
-        left.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        indicator = tk.Frame(wrap, bg=COLORS["sidebar"], width=4)
+        indicator.pack(side="left", fill="y", pady=6)
 
-        l_head = tk.Frame(left, bg=COLORS["surface"])
+        inner = tk.Frame(wrap, bg=COLORS["sidebar"], padx=12, pady=9)
+        inner.pack(side="left", fill="both", expand=True)
+
+        lbl_t = tk.Label(
+            inner,
+            text=title,
+            bg=COLORS["sidebar"],
+            fg=COLORS["text"],
+            font=(FONT_FAMILY, 10, "bold"),
+            anchor="w",
+        )
+        lbl_t.pack(fill="x")
+        lbl_s = tk.Label(
+            inner,
+            text=sub,
+            bg=COLORS["sidebar"],
+            fg=COLORS["text_muted"],
+            font=(FONT_FAMILY, 8),
+            anchor="w",
+        )
+        lbl_s.pack(fill="x", pady=(1, 0))
+
+        for w in (wrap, indicator, inner, lbl_t, lbl_s):
+            w.bind("<Button-1>", lambda _e, k=key: self._switch_page(k))
+
+        self._nav_widgets[key] = (wrap, inner, lbl_t, lbl_s)
+        # 把 indicator 单独绑定属性便于刷新
+        wrap._indicator = indicator  # type: ignore[attr-defined]
+
+    def _switch_page(self, key: str) -> None:
+        self._active_nav = key
+        for k, page in self._pages.items():
+            if k == key:
+                page.pack(fill="both", expand=True)
+            else:
+                page.pack_forget()
+
+        for k, (wrap, inner, lbl_t, lbl_s) in self._nav_widgets.items():
+            ind: tk.Frame = wrap._indicator  # type: ignore[attr-defined]
+            if k == key:
+                bg = COLORS["primary_soft"]
+                wrap.configure(bg=bg)
+                inner.configure(bg=bg)
+                ind.configure(bg=COLORS["primary"])
+                lbl_t.configure(bg=bg, fg=COLORS["primary"])
+                lbl_s.configure(bg=bg, fg=COLORS["text_secondary"])
+            else:
+                bg = COLORS["sidebar"]
+                wrap.configure(bg=bg)
+                inner.configure(bg=bg)
+                ind.configure(bg=bg)
+                lbl_t.configure(bg=bg, fg=COLORS["text"])
+                lbl_s.configure(bg=bg, fg=COLORS["text_muted"])
+
+    def _make_card(self, parent: tk.Misc, padx: int = 18, pady: int = 14) -> tk.Frame:
+        outer = tk.Frame(
+            parent,
+            bg=COLORS["card"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+            padx=padx,
+            pady=pady,
+        )
+        return outer
+
+    def _make_page_header(
+        self,
+        parent: tk.Misc,
+        title: str,
+        subtitle: str,
+        action_text: str | None = None,
+        action_cmd: Callable[[], None] | None = None,
+    ) -> tk.Frame:
+        head = tk.Frame(parent, bg=COLORS["bg"])
+        head.pack(fill="x", pady=(0, 16))
+        left = tk.Frame(head, bg=COLORS["bg"])
+        left.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            left,
+            text=title,
+            bg=COLORS["bg"],
+            fg=COLORS["text"],
+            font=(FONT_FAMILY, 18, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            left,
+            text=subtitle,
+            bg=COLORS["bg"],
+            fg=COLORS["text_secondary"],
+            font=(FONT_FAMILY, 9),
+        ).pack(anchor="w", pady=(3, 0))
+        if action_text and action_cmd:
+            PillButton(
+                head,
+                text=action_text,
+                variant="secondary",
+                height=34,
+                font_size=9,
+                command=action_cmd,
+                bg_parent=COLORS["bg"],
+            ).pack(side="right", anchor="s")
+        return head
+
+    # ------------------------------------------------------------------
+    # Page 1: 一站式换机清理
+    # ------------------------------------------------------------------
+    def _build_page_one_stop(self, parent: tk.Misc) -> tk.Frame:
+        page = tk.Frame(parent, bg=COLORS["bg"], padx=28, pady=22)
+        self._make_page_header(
+            page,
+            "一站式换机清理",
+            "自动扫描浏览器密码、密钥与系统痕迹并安全粉碎，不损坏操作系统",
+            action_text="↻ 重新扫描",
+            action_cmd=self._refresh_privacy_scan,
+        )
+
+        # 顶部摘要 + 算法分段选择器卡片
+        top_card = self._make_card(page, padx=18, pady=12)
+        top_card.pack(fill="x", pady=(0, 12))
+
+        self.lbl_one_stop_summary = tk.Label(
+            top_card,
+            text="正在扫描隐私残留...",
+            bg=COLORS["card"],
+            fg=COLORS["text"],
+            font=(FONT_FAMILY, 10, "bold"),
+        )
+        self.lbl_one_stop_summary.pack(side="left")
+
+        self.one_stop_method_var = tk.StringVar(value=WipeMethod.RANDOM.value)
+        SegmentedControl(
+            top_card,
+            _METHOD_SHORT_OPTIONS,
+            self.one_stop_method_var,
+        ).pack(side="right")
+
+        # 中间主内容区（左侧隐私列表 + 右侧/底部紧凑加固）
+        split = tk.Frame(page, bg=COLORS["bg"])
+        split.pack(fill="both", expand=True)
+
+        # 隐私列表滚动区
+        list_card = self._make_card(split, padx=14, pady=12)
+        list_card.pack(side="left", fill="both", expand=True, padx=(0, 12))
+
+        l_head = tk.Frame(list_card, bg=COLORS["card"])
         l_head.pack(fill="x", pady=(0, 8))
         tk.Label(
             l_head,
-            text="隐私与敏感残留扫描（安全粉碎后不可恢复）",
-            bg=COLORS["surface"],
+            text="隐私与敏感数据",
+            bg=COLORS["card"],
             fg=COLORS["text"],
             font=(FONT_FAMILY, 11, "bold"),
         ).pack(side="left")
-        ttk.Button(
+        tk.Label(
             l_head,
-            text="重新扫描",
-            style="Secondary.TButton",
-            command=self._refresh_privacy_scan,
+            text="聊天软件与个人目录默认不勾选，请确认已迁移后再选",
+            bg=COLORS["card"],
+            fg=COLORS["text_muted"],
+            font=(FONT_FAMILY, 8),
         ).pack(side="right")
 
-        self.privacy_scroll = ScrollableFrame(left, bg=COLORS["surface"])
+        self.privacy_scroll = CleanScrollArea(list_card, bg=COLORS["card"])
         self.privacy_scroll.pack(fill="both", expand=True)
 
-        # 右侧：系统级防恢复开关 + 执行按钮
-        right = tk.Frame(container, bg=COLORS["surface"], padx=14, pady=12, width=330)
-        right.pack(side="right", fill="y")
-        right.pack_propagate(False)
+        # 右侧系统加固开关卡片（宽敞清爽）
+        sys_card = self._make_card(split, padx=18, pady=16)
+        sys_card.configure(width=285)
+        sys_card.pack(side="right", fill="y")
+        sys_card.pack_propagate(False)
 
         tk.Label(
-            right,
-            text="系统级防恢复加固项",
-            bg=COLORS["surface"],
+            sys_card,
+            text="系统防恢复加固",
+            bg=COLORS["card"],
             fg=COLORS["text"],
             font=(FONT_FAMILY, 11, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(anchor="w", pady=(0, 10))
 
         self.var_sys_recycle = tk.BooleanVar(value=True)
         self.var_sys_vss = tk.BooleanVar(value=True)
         self.var_sys_usn = tk.BooleanVar(value=True)
+        self.var_sys_mru = tk.BooleanVar(value=True)
         self.var_sys_hiber = tk.BooleanVar(value=True)
         self.var_sys_pagefile = tk.BooleanVar(value=True)
         self.var_sys_clip_dns = tk.BooleanVar(value=True)
 
-        sys_checks = [
-            (self.var_sys_recycle, "清空全部盘符回收站"),
-            (self.var_sys_vss, "删除 Windows 卷影副本 (VSS)"),
-            (self.var_sys_usn, "清除 NTFS USN 文件变更日志"),
-            (self.var_sys_hiber, "关闭休眠并删除 hiberfil.sys"),
-            (self.var_sys_pagefile, "关机自动清零虚拟内存 pagefile.sys"),
-            (self.var_sys_clip_dns, "清空剪贴板与 DNS 解析缓存"),
+        toggles = [
+            (self.var_sys_recycle, "清空回收站"),
+            (self.var_sys_vss, "删除卷影副本 (VSS)"),
+            (self.var_sys_usn, "清除 NTFS USN 日志"),
+            (self.var_sys_mru, "清理注册表历史 (MRU)"),
+            (self.var_sys_hiber, "删除休眠内存快照"),
+            (self.var_sys_pagefile, "关机清零虚拟内存"),
+            (self.var_sys_clip_dns, "清空剪贴板与 DNS"),
         ]
-        for var, text in sys_checks:
-            ttk.Checkbutton(right, text=text, variable=var, style="Card.TCheckbutton").pack(
-                anchor="w", pady=3
-            )
+        for var, label in toggles:
+            row = tk.Frame(sys_card, bg=COLORS["card"])
+            row.pack(fill="x", pady=5)
+            tk.Label(
+                row,
+                text=label,
+                bg=COLORS["card"],
+                fg=COLORS["text_secondary"],
+                font=(FONT_FAMILY, 9),
+            ).pack(side="left")
+            ToggleSwitch(row, var, bg_parent=COLORS["card"]).pack(side="right")
 
-        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=12)
+        spacer = tk.Frame(sys_card, bg=COLORS["card"])
+        spacer.pack(fill="both", expand=True)
 
-        tk.Label(
-            right,
-            text="粉碎覆写算法",
-            bg=COLORS["surface"],
-            fg=COLORS["text"],
-            font=(FONT_FAMILY, 10, "bold"),
-        ).pack(anchor="w", pady=(0, 4))
-
-        self.one_stop_method_var = tk.StringVar(value=WipeMethod.RANDOM.value)
-        for m in (WipeMethod.RANDOM, WipeMethod.ZERO, WipeMethod.DOD_3PASS):
-            ttk.Radiobutton(
-                right,
-                text=WIPE_METHOD_LABELS[m].split("（")[0],
-                value=m.value,
-                variable=self.one_stop_method_var,
-                style="Card.TRadiobutton",
-            ).pack(anchor="w", pady=2)
-
-        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=12)
-
-        self.lbl_one_stop_summary = tk.Label(
-            right,
-            text="当前已选：计算中...",
-            bg=COLORS["surface"],
-            fg=COLORS["accent_hover"],
-            justify="left",
-            wraplength=300,
-            font=(FONT_FAMILY, 9),
-        )
-        self.lbl_one_stop_summary.pack(anchor="w", pady=(0, 10))
-
-        self.btn_run_one_stop = ttk.Button(
-            right,
-            text="执行一键隐私粉碎与系统加固",
-            style="Danger.TButton",
+        self.btn_run_one_stop = PillButton(
+            sys_card,
+            text="安全粉碎并加固系统",
+            variant="danger",
+            width=245,
+            height=42,
             command=self._start_one_stop_cleanup,
+            bg_parent=COLORS["card"],
         )
-        self.btn_run_one_stop.pack(fill="x", pady=(0, 8))
+        self.btn_run_one_stop.pack(fill="x", pady=(10, 8))
 
-        ttk.Button(
-            right,
-            text="下一步：打开系统重置或深擦空闲区 →",
-            style="Secondary.TButton",
-            command=lambda: self.notebook.select(self.tab_post_reset),
+        PillButton(
+            sys_card,
+            text="前往深擦空闲空间 →",
+            variant="ghost",
+            width=245,
+            height=32,
+            font_size=9,
+            bold=False,
+            command=lambda: self._switch_page("post_reset"),
+            bg_parent=COLORS["card"],
         ).pack(fill="x")
 
-    # ------------------------------------------------------------------
-    # Tab 2: 重置后防恢复深擦
-    # ------------------------------------------------------------------
-    def _build_tab_post_reset(self) -> None:
-        container = tk.Frame(self.tab_post_reset, bg=COLORS["bg"], padx=10, pady=10)
-        container.pack(fill="both", expand=True)
+        return page
 
-        # 说明横幅
-        banner = tk.Frame(
-            container,
-            bg="#0C2D48",
-            padx=14,
-            pady=10,
-            highlightbackground=COLORS["accent"],
-            highlightthickness=1,
+    # ------------------------------------------------------------------
+    # Page 2: 重置后防恢复深擦
+    # ------------------------------------------------------------------
+    def _build_page_post_reset(self, parent: tk.Misc) -> tk.Frame:
+        page = tk.Frame(parent, bg=COLORS["bg"], padx=28, pady=22)
+        self._make_page_header(
+            page,
+            "重置后防恢复深擦",
+            "仅向已删除数据所在的空闲扇区写入覆盖流并触发 SSD TRIM，绝不删除现有文件",
+            action_text="↻ 刷新磁盘",
+            action_cmd=self._refresh_drives,
         )
-        banner.pack(fill="x", pady=(0, 10))
+
+        # 绿色安全承诺条
+        safe_banner = tk.Frame(
+            page,
+            bg=COLORS["success_soft"],
+            padx=16,
+            pady=10,
+        )
+        safe_banner.pack(fill="x", pady=(0, 12))
         tk.Label(
-            banner,
-            text="适用场景：您已完成「Windows 重置此电脑」或已手动删除旧文件，担心被 DiskGenius / Recuva 等工具恢复数据。",
-            bg="#0C2D48",
-            fg="#E0F2FE",
-            font=(FONT_FAMILY, 10, "bold"),
+            safe_banner,
+            text="✓  安全承诺：适合在「Windows 重置此电脑」后或删完文件后运行。现有系统、软件与文件完全不受影响。",
+            bg=COLORS["success_soft"],
+            fg=COLORS["success"],
+            font=(FONT_FAMILY, 9, "bold"),
         ).pack(anchor="w")
+
+        # 磁盘分区滚动列表
+        self.drive_scroll = CleanScrollArea(page, bg=COLORS["bg"])
+        self.drive_scroll.pack(fill="both", expand=True, pady=(0, 12))
+
+        # 底部控制卡片
+        ctrl = self._make_card(page, padx=18, pady=14)
+        ctrl.pack(fill="x")
+
+        row1 = tk.Frame(ctrl, bg=COLORS["card"])
+        row1.pack(fill="x", pady=(0, 12))
         tk.Label(
-            banner,
-            text="安全承诺：本模式绝对不会删除任何现存文件与系统程序，仅向“已删除数据所在的空闲扇区 / MFT 槽位”覆写数据并触发 SSD TRIM。",
-            bg="#0C2D48",
-            fg="#BAE6FD",
-            font=(FONT_FAMILY, 9),
-        ).pack(anchor="w", pady=(2, 0))
-
-        body = tk.Frame(container, bg=COLORS["bg"])
-        body.pack(fill="both", expand=True)
-
-        # 左侧磁盘列表
-        left = tk.Frame(body, bg=COLORS["surface"], padx=12, pady=12)
-        left.pack(side="left", fill="both", expand=True, padx=(0, 8))
-
-        d_head = tk.Frame(left, bg=COLORS["surface"])
-        d_head.pack(fill="x", pady=(0, 8))
-        tk.Label(
-            d_head,
-            text="选择需要深擦空闲空间的磁盘分区",
-            bg=COLORS["surface"],
+            row1,
+            text="覆写强度",
+            bg=COLORS["card"],
             fg=COLORS["text"],
-            font=(FONT_FAMILY, 11, "bold"),
-        ).pack(side="left")
-        ttk.Button(
-            d_head,
-            text="刷新磁盘列表",
-            style="Secondary.TButton",
-            command=self._refresh_drives,
-        ).pack(side="right")
-
-        self.drive_scroll = ScrollableFrame(left, bg=COLORS["surface"])
-        self.drive_scroll.pack(fill="both", expand=True)
-
-        # 右侧配置面板
-        right = tk.Frame(body, bg=COLORS["surface"], padx=14, pady=12, width=350)
-        right.pack(side="right", fill="y")
-        right.pack_propagate(False)
-
-        tk.Label(
-            right,
-            text="空闲空间覆写算法",
-            bg=COLORS["surface"],
-            fg=COLORS["text"],
-            font=(FONT_FAMILY, 11, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
+            font=(FONT_FAMILY, 10, "bold"),
+        ).pack(side="left", padx=(0, 12))
 
         self.free_method_var = tk.StringVar(value=WipeMethod.ZERO.value)
-        for m in (WipeMethod.ZERO, WipeMethod.RANDOM, WipeMethod.DOD_3PASS):
-            ttk.Radiobutton(
-                right,
-                text=WIPE_METHOD_LABELS[m],
-                value=m.value,
-                variable=self.free_method_var,
-                style="Card.TRadiobutton",
-            ).pack(anchor="w", pady=4)
+        SegmentedControl(
+            row1,
+            _METHOD_SHORT_OPTIONS,
+            self.free_method_var,
+        ).pack(side="left")
 
-        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=12)
+        self.btn_run_free_wipe = PillButton(
+            row1,
+            text="开始深度防恢复擦除",
+            variant="primary",
+            width=190,
+            height=40,
+            command=self._start_free_space_wipe,
+            bg_parent=COLORS["card"],
+        )
+        self.btn_run_free_wipe.pack(side="right")
 
-        tk.Label(
-            right,
-            text="防恢复增强选项",
-            bg=COLORS["surface"],
-            fg=COLORS["text"],
-            font=(FONT_FAMILY, 11, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
+        row2 = tk.Frame(ctrl, bg=COLORS["card"])
+        row2.pack(fill="x")
 
         self.var_scrub_mft = tk.BooleanVar(value=True)
         self.var_auto_trim = tk.BooleanVar(value=True)
         self.var_wipe_vss_usn = tk.BooleanVar(value=True)
 
-        ttk.Checkbutton(
-            right,
-            text="刷写 NTFS MFT 历史文件名与小文件槽位",
-            variable=self.var_scrub_mft,
-            style="Card.TCheckbutton",
-        ).pack(anchor="w", pady=3)
-        ttk.Checkbutton(
-            right,
-            text="SSD 分区覆写后自动执行 TRIM 物理擦除",
-            variable=self.var_auto_trim,
-            style="Card.TCheckbutton",
-        ).pack(anchor="w", pady=3)
-        ttk.Checkbutton(
-            right,
-            text="同步清除卷影副本 (VSS) 与 USN 日志",
-            variable=self.var_wipe_vss_usn,
-            style="Card.TCheckbutton",
-        ).pack(anchor="w", pady=3)
+        for var, txt in (
+            (self.var_scrub_mft, "刷写 NTFS MFT 残留槽位"),
+            (self.var_auto_trim, "SSD 自动 TRIM 物理回收"),
+            (self.var_wipe_vss_usn, "同步清除卷影与 USN 日志"),
+        ):
+            item_box = tk.Frame(row2, bg=COLORS["card"])
+            item_box.pack(side="left", padx=(0, 22))
+            ToggleSwitch(item_box, var, bg_parent=COLORS["card"]).pack(side="left")
+            tk.Label(
+                item_box,
+                text=txt,
+                bg=COLORS["card"],
+                fg=COLORS["text_secondary"],
+                font=(FONT_FAMILY, 9),
+                padx=8,
+            ).pack(side="left")
 
-        tk.Label(
-            right,
-            text="\n提示：系统盘会自动保留 64 MB 安全缓冲空间，写入完成后自动删除全部临时占位文件，磁盘可用空间将完整归还。",
-            bg=COLORS["surface"],
-            fg=COLORS["text_muted"],
-            wraplength=320,
-            justify="left",
-            font=(FONT_FAMILY, 9),
-        ).pack(anchor="w", pady=(6, 12))
+        return page
 
-        self.btn_run_free_wipe = ttk.Button(
-            right,
-            text="开始深度防恢复擦除",
-            style="Accent.TButton",
-            command=self._start_free_space_wipe,
+    # ------------------------------------------------------------------
+    # Page 3: 文件强力粉碎机
+    # ------------------------------------------------------------------
+    def _build_page_shredder(self, parent: tk.Misc) -> tk.Frame:
+        page = tk.Frame(parent, bg=COLORS["bg"], padx=28, pady=22)
+        self._make_page_header(
+            page,
+            "文件强力粉碎机",
+            "覆写文件内容、清除 NTFS 备用数据流 (ADS) 并混淆重命名，确保无法还原",
+            action_text=self._ctx_menu_button_text(),
+            action_cmd=self._toggle_context_menu,
         )
-        self.btn_run_free_wipe.pack(fill="x")
+        # 保存顶部操作按钮引用以便刷新文字
+        self.btn_ctx_menu = page.winfo_children()[0].winfo_children()[-1]
 
-    # ------------------------------------------------------------------
-    # Tab 3: 文件强力粉碎机
-    # ------------------------------------------------------------------
-    def _build_tab_shredder(self) -> None:
-        container = tk.Frame(self.tab_shredder, bg=COLORS["surface"], padx=16, pady=14)
-        container.pack(fill="both", expand=True, padx=10, pady=10)
+        card = self._make_card(page, padx=18, pady=16)
+        card.pack(fill="both", expand=True)
 
-        tk.Label(
-            container,
-            text="文件与文件夹强力粉碎机（覆写内容 + 混淆重命名 MFT 记录 + 永久删除）",
-            bg=COLORS["surface"],
-            fg=COLORS["text"],
-            font=(FONT_FAMILY, 11, "bold"),
-        ).pack(anchor="w")
-        tk.Label(
-            container,
-            text="粉碎后的文件无法通过回收站或任何专业数据恢复软件找回。系统核心目录受内置安全护栏保护，不可被误选。",
-            bg=COLORS["surface"],
-            fg=COLORS["text_muted"],
-            font=(FONT_FAMILY, 9),
-        ).pack(anchor="w", pady=(2, 10))
+        toolbar = tk.Frame(card, bg=COLORS["card"])
+        toolbar.pack(fill="x", pady=(0, 12))
 
-        toolbar = tk.Frame(container, bg=COLORS["surface"])
-        toolbar.pack(fill="x", pady=(0, 8))
-        ttk.Button(
-            toolbar, text="+ 添加文件", style="Secondary.TButton", command=self._add_shred_files
+        PillButton(
+            toolbar,
+            text="+ 添加文件",
+            variant="secondary",
+            width=116,
+            height=34,
+            font_size=9,
+            command=self._add_shred_files,
+            bg_parent=COLORS["card"],
         ).pack(side="left", padx=(0, 8))
-        ttk.Button(
-            toolbar, text="+ 添加文件夹", style="Secondary.TButton", command=self._add_shred_folder
+        PillButton(
+            toolbar,
+            text="+ 添加文件夹",
+            variant="secondary",
+            width=126,
+            height=34,
+            font_size=9,
+            command=self._add_shred_folder,
+            bg_parent=COLORS["card"],
         ).pack(side="left", padx=(0, 8))
-        ttk.Button(
-            toolbar, text="移除选中", style="Secondary.TButton", command=self._remove_shred_selected
-        ).pack(side="left", padx=(0, 8))
-        ttk.Button(
-            toolbar, text="清空列表", style="Secondary.TButton", command=self._clear_shred_list
+        PillButton(
+            toolbar,
+            text="清空列表",
+            variant="ghost",
+            width=88,
+            height=34,
+            font_size=9,
+            bold=False,
+            command=self._clear_shred_list,
+            bg_parent=COLORS["card"],
         ).pack(side="left")
 
-        self.shred_listbox = tk.Listbox(
-            container,
-            bg="#0B1220",
-            fg=COLORS["text"],
-            selectbackground=COLORS["accent"],
-            relief="flat",
-            font=("Consolas", 10),
-            selectmode=tk.EXTENDED,
+        self.lbl_shred_count = tk.Label(
+            toolbar,
+            text="0 项待粉碎",
+            bg=COLORS["card"],
+            fg=COLORS["text_muted"],
+            font=(FONT_FAMILY, 9),
         )
-        self.shred_listbox.pack(fill="both", expand=True, pady=(0, 10))
+        self.lbl_shred_count.pack(side="right")
 
-        bottom = tk.Frame(container, bg=COLORS["surface"])
+        self.shred_scroll = CleanScrollArea(card, bg=COLORS["card_subtle"])
+        self.shred_scroll.pack(fill="both", expand=True, pady=(0, 14))
+
+        bottom = tk.Frame(card, bg=COLORS["card"])
         bottom.pack(fill="x")
 
-        tk.Label(
+        self.shred_method_var = tk.StringVar(value=WipeMethod.RANDOM.value)
+        SegmentedControl(
             bottom,
-            text="粉碎算法：",
-            bg=COLORS["surface"],
-            fg=COLORS["text"],
-            font=(FONT_FAMILY, 10, "bold"),
+            _METHOD_SHORT_OPTIONS,
+            self.shred_method_var,
         ).pack(side="left")
 
-        self.shred_method_var = tk.StringVar(value=WipeMethod.RANDOM.value)
-        for m in (WipeMethod.RANDOM, WipeMethod.ZERO, WipeMethod.DOD_3PASS):
-            ttk.Radiobutton(
-                bottom,
-                text=WIPE_METHOD_LABELS[m].split("（")[0],
-                value=m.value,
-                variable=self.shred_method_var,
-                style="Card.TRadiobutton",
-            ).pack(side="left", padx=8)
-
-        self.btn_run_shred = ttk.Button(
+        self.btn_run_shred = PillButton(
             bottom,
-            text="立即彻底粉碎以上项目",
-            style="Danger.TButton",
+            text="彻底粉碎以上项目",
+            variant="danger",
+            width=176,
+            height=40,
             command=self._start_custom_shred,
+            bg_parent=COLORS["card"],
         )
         self.btn_run_shred.pack(side="right")
 
+        self._render_shred_list()
+        return page
+
     # ------------------------------------------------------------------
-    # Tab 4: 换机体检与系统重置
+    # Page 4: 换机体检与系统重置
     # ------------------------------------------------------------------
-    def _build_tab_reset_guide(self) -> None:
-        container = tk.Frame(self.tab_reset_guide, bg=COLORS["bg"], padx=10, pady=10)
-        container.pack(fill="both", expand=True)
+    def _build_page_audit(self, parent: tk.Misc) -> tk.Frame:
+        page = tk.Frame(parent, bg=COLORS["bg"], padx=28, pady=22)
+        self._make_page_header(
+            page,
+            "换机体检与审计证书",
+            "检查影响防恢复的关键系统配置，联动 Windows 重置并导出 SHA-256 擦除证书",
+            action_text="↻ 重新体检",
+            action_cmd=self._refresh_audit,
+        )
 
-        # 上半部分：体检卡片 + 操作按钮
-        top = tk.Frame(container, bg=COLORS["surface"], padx=14, pady=12)
-        top.pack(fill="x", pady=(0, 10))
+        # 体检结果卡片
+        audit_card = self._make_card(page, padx=18, pady=14)
+        audit_card.pack(fill="both", expand=True, pady=(0, 12))
 
-        t_head = tk.Frame(top, bg=COLORS["surface"])
-        t_head.pack(fill="x", pady=(0, 8))
-        tk.Label(
-            t_head,
-            text="整机防恢复状态体检",
-            bg=COLORS["surface"],
-            fg=COLORS["text"],
-            font=(FONT_FAMILY, 11, "bold"),
-        ).pack(side="left")
-        ttk.Button(
-            t_head,
-            text="重新体检",
-            style="Secondary.TButton",
-            command=self._refresh_audit,
-        ).pack(side="right")
+        self.audit_scroll = CleanScrollArea(audit_card, bg=COLORS["card"])
+        self.audit_scroll.pack(fill="both", expand=True)
 
-        self.audit_container = tk.Frame(top, bg=COLORS["surface"])
-        self.audit_container.pack(fill="x", pady=(0, 10))
+        # 操作按钮条
+        act_row = tk.Frame(page, bg=COLORS["bg"])
+        act_row.pack(fill="x", pady=(0, 12))
 
-        actions = tk.Frame(top, bg=COLORS["surface"])
-        actions.pack(fill="x")
-        ttk.Button(
-            actions,
-            text="打开 Windows「重置此电脑」系统设置",
-            style="Accent.TButton",
+        PillButton(
+            act_row,
+            text="打开 Windows 重置此电脑",
+            variant="primary",
+            width=210,
+            height=40,
             command=self._open_win_reset,
+            bg_parent=COLORS["bg"],
         ).pack(side="left", padx=(0, 10))
-        self.btn_sys_harden = ttk.Button(
-            actions,
-            text="一键执行系统级防恢复加固（VSS + 休眠 + 页面文件 + USN）",
-            style="Secondary.TButton",
-            command=self._start_system_hardening_only,
-        )
-        self.btn_sys_harden.pack(side="left")
 
-        # 下半部分：标准 SOP 指南
-        bottom = tk.Frame(container, bg=COLORS["surface"], padx=14, pady=12)
-        bottom.pack(fill="both", expand=True)
+        self.btn_sys_harden = PillButton(
+            act_row,
+            text="一键系统防恢复加固",
+            variant="secondary",
+            width=176,
+            height=40,
+            command=self._start_system_hardening_only,
+            bg_parent=COLORS["bg"],
+        )
+        self.btn_sys_harden.pack(side="left", padx=(0, 10))
+
+        PillButton(
+            act_row,
+            text="导出审计证书 (HTML/MD/JSON)",
+            variant="secondary",
+            width=220,
+            height=40,
+            command=self._export_report_dialog,
+            bg_parent=COLORS["bg"],
+        ).pack(side="left")
+
+        # 极简三步换机卡片（替代纯文本大段落）
+        sop_card = self._make_card(page, padx=18, pady=14)
+        sop_card.pack(fill="x")
 
         tk.Label(
-            bottom,
-            text="换机防恢复标准操作指引 (SOP)",
-            bg=COLORS["surface"],
+            sop_card,
+            text="推荐换机三步法",
+            bg=COLORS["card"],
             fg=COLORS["text"],
-            font=(FONT_FAMILY, 11, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
+            font=(FONT_FAMILY, 10, "bold"),
+        ).pack(anchor="w", pady=(0, 10))
 
-        guide_box = tk.Text(
-            bottom,
-            bg="#0B1220",
-            fg="#E2E8F0",
-            relief="flat",
-            font=(FONT_FAMILY, 10),
-            wrap="word",
-            padx=12,
-            pady=10,
-        )
-        guide_box.insert("1.0", get_reset_and_post_wipe_guide())
-        guide_box.configure(state="disabled")
-        guide_box.pack(fill="both", expand=True)
+        steps_row = tk.Frame(sop_card, bg=COLORS["card"])
+        steps_row.pack(fill="x")
+
+        steps = [
+            ("01 清理与加固", "在「换机清理」粉碎浏览器密码、密钥与微信等已迁移目录，清除卷影与注册表记录。"),
+            ("02 重置系统", "打开 Windows「重置此电脑」→ 删除所有内容 → 更改设置中务必开启「清理数据」。"),
+            ("03 重置后深擦", "进入新系统后运行「防恢复深擦」，对所有分区执行空闲覆写 + SSD TRIM，导出证书。"),
+        ]
+        for idx, (st_title, st_desc) in enumerate(steps):
+            col = tk.Frame(steps_row, bg=COLORS["card_subtle"], padx=12, pady=10)
+            col.pack(side="left", fill="both", expand=True, padx=(0 if idx == 0 else 8, 0))
+            tk.Label(
+                col,
+                text=st_title,
+                bg=COLORS["card_subtle"],
+                fg=COLORS["primary"],
+                font=(FONT_FAMILY, 9, "bold"),
+            ).pack(anchor="w")
+            tk.Label(
+                col,
+                text=st_desc,
+                bg=COLORS["card_subtle"],
+                fg=COLORS["text_secondary"],
+                wraplength=220,
+                justify="left",
+                font=(FONT_FAMILY, 8),
+            ).pack(anchor="w", pady=(4, 0))
+
+        return page
 
     # ------------------------------------------------------------------
-    # 数据刷新逻辑
+    # 数据刷新与渲染
     # ------------------------------------------------------------------
     def _refresh_privacy_scan(self) -> None:
         for child in self.privacy_scroll.inner.winfo_children():
@@ -651,10 +860,11 @@ class CleanSlateApp:
         if not self._privacy_items:
             tk.Label(
                 self.privacy_scroll.inner,
-                text="未检测到常见隐私痕迹或残留目录。",
-                bg=COLORS["surface"],
+                text="未检测到常见隐私痕迹或残留目录",
+                bg=COLORS["card"],
                 fg=COLORS["text_muted"],
-                pady=20,
+                pady=40,
+                font=(FONT_FAMILY, 10),
             ).pack()
             self._update_privacy_summary()
             return
@@ -665,74 +875,94 @@ class CleanSlateApp:
                 current_cat = item.category
                 tk.Label(
                     self.privacy_scroll.inner,
-                    text=f"▎ {current_cat}",
-                    bg=COLORS["surface"],
-                    fg=COLORS["accent_hover"],
-                    font=(FONT_FAMILY, 10, "bold"),
+                    text=current_cat,
+                    bg=COLORS["card"],
+                    fg=COLORS["text_muted"],
+                    font=(FONT_FAMILY, 9, "bold"),
                     pady=6,
-                ).pack(anchor="w", padx=4)
+                ).pack(anchor="w", padx=2, pady=(6, 2))
 
             row = tk.Frame(
                 self.privacy_scroll.inner,
-                bg=COLORS["surface_alt"],
-                padx=10,
-                pady=8,
+                bg=COLORS["card_subtle"],
+                padx=12,
+                pady=10,
             )
-            row.pack(fill="x", padx=4, pady=3)
+            row.pack(fill="x", padx=2, pady=3)
 
             var = tk.BooleanVar(value=item.default_selected)
             var.trace_add("write", lambda *_: self._update_privacy_summary())
             self._privacy_vars[item.item_id] = var
 
-            top_line = tk.Frame(row, bg=COLORS["surface_alt"])
-            top_line.pack(fill="x")
+            chk = ModernCheck(row, var, bg_parent=COLORS["card_subtle"])
+            chk.pack(side="left", anchor="n", pady=2)
 
-            cb = tk.Checkbutton(
-                top_line,
+            mid = tk.Frame(row, bg=COLORS["card_subtle"], padx=10)
+            mid.pack(side="left", fill="x", expand=True)
+
+            title_lbl = tk.Label(
+                mid,
                 text=item.name,
-                variable=var,
-                bg=COLORS["surface_alt"],
+                bg=COLORS["card_subtle"],
                 fg=COLORS["text"],
-                selectcolor="#0F172A",
-                activebackground=COLORS["surface_alt"],
-                activeforeground=COLORS["text"],
                 font=(FONT_FAMILY, 10, "bold"),
+                cursor="hand2",
+                anchor="w",
             )
-            cb.pack(side="left")
+            title_lbl.pack(fill="x")
+            title_lbl.bind("<Button-1>", lambda _e, v=var: v.set(not v.get()))
 
-            risk_color = (
-                COLORS["danger"]
-                if item.risk_level == "高"
-                else (COLORS["warning"] if item.risk_level == "中" else COLORS["success"])
-            )
-            tk.Label(
-                top_line,
-                text=f"风险:{item.risk_level} | {item.file_count} 文件 | {format_bytes(item.size_bytes)}",
-                bg=COLORS["surface_alt"],
-                fg=risk_color,
-                font=(FONT_FAMILY, 9, "bold"),
-            ).pack(side="right")
-
-            tk.Label(
-                row,
+            desc_lbl = tk.Label(
+                mid,
                 text=item.description,
-                bg=COLORS["surface_alt"],
-                fg=COLORS["text_muted"],
-                wraplength=560,
+                bg=COLORS["card_subtle"],
+                fg=COLORS["text_secondary"],
+                wraplength=390,
                 justify="left",
-                font=(FONT_FAMILY, 9),
-            ).pack(anchor="w", padx=(22, 0), pady=(2, 0))
+                font=(FONT_FAMILY, 8),
+                anchor="w",
+            )
+            desc_lbl.pack(fill="x", pady=(2, 0))
+
+            right_meta = tk.Frame(row, bg=COLORS["card_subtle"])
+            right_meta.pack(side="right", anchor="n")
+
+            if item.requires_backup_warning:
+                b_bg, b_fg, b_txt = COLORS["warning_soft"], COLORS["warning"], "需已备份"
+            elif item.risk_level == "高":
+                b_bg, b_fg, b_txt = COLORS["danger_soft"], COLORS["danger"], "高危隐私"
+            else:
+                b_bg, b_fg, b_txt = COLORS["primary_soft"], COLORS["primary"], "建议清理"
+
+            tk.Label(
+                right_meta,
+                text=b_txt,
+                bg=b_bg,
+                fg=b_fg,
+                padx=7,
+                pady=2,
+                font=(FONT_FAMILY, 8, "bold"),
+            ).pack(anchor="e")
+            tk.Label(
+                right_meta,
+                text=format_bytes(item.size_bytes),
+                bg=COLORS["card_subtle"],
+                fg=COLORS["text"],
+                font=(FONT_FAMILY, 9, "bold"),
+            ).pack(anchor="e", pady=(4, 0))
 
         self._update_privacy_summary()
 
     def _update_privacy_summary(self) -> None:
         selected = [
-            it for it in self._privacy_items if self._privacy_vars.get(it.item_id) and self._privacy_vars[it.item_id].get()
+            it
+            for it in self._privacy_items
+            if self._privacy_vars.get(it.item_id) and self._privacy_vars[it.item_id].get()
         ]
         total_files = sum(it.file_count for it in selected)
         total_bytes = sum(it.size_bytes for it in selected)
         self.lbl_one_stop_summary.configure(
-            text=f"已勾选 {len(selected)} 项隐私数据\n预计粉碎：{total_files} 个文件（{format_bytes(total_bytes)}）"
+            text=f"已选 {len(selected)} 项  ·  {total_files} 个文件 ({format_bytes(total_bytes)})"
         )
 
     def _refresh_drives(self) -> None:
@@ -742,89 +972,173 @@ class CleanSlateApp:
         self._drive_vars.clear()
 
         for d in self._drives:
-            card = tk.Frame(
-                self.drive_scroll.inner,
-                bg=COLORS["surface_alt"],
-                padx=12,
-                pady=10,
-            )
-            card.pack(fill="x", padx=4, pady=4)
+            card = self._make_card(self.drive_scroll.inner, padx=16, pady=12)
+            card.pack(fill="x", pady=4)
 
-            # 默认勾选除移动磁盘外的分区或非只读分区
-            default_chk = d.drive_type == "Fixed"
-            var = tk.BooleanVar(value=default_chk)
+            var = tk.BooleanVar(value=(d.drive_type == "Fixed"))
             self._drive_vars[d.letter] = var
 
-            top = tk.Frame(card, bg=COLORS["surface_alt"])
-            top.pack(fill="x")
+            top = tk.Frame(card, bg=COLORS["card"])
+            top.pack(fill="x", pady=(0, 8))
 
-            tk.Checkbutton(
+            ModernCheck(top, var, bg_parent=COLORS["card"]).pack(side="left")
+
+            title_lbl = tk.Label(
                 top,
-                text=f"{d.letter}: 盘  ({d.label})",
-                variable=var,
-                bg=COLORS["surface_alt"],
+                text=f"  {d.letter}: 盘  ·  {d.label}",
+                bg=COLORS["card"],
                 fg=COLORS["text"],
-                selectcolor="#0F172A",
-                activebackground=COLORS["surface_alt"],
-                activeforeground=COLORS["text"],
                 font=(FONT_FAMILY, 11, "bold"),
-            ).pack(side="left")
+                cursor="hand2",
+            )
+            title_lbl.pack(side="left")
+            title_lbl.bind("<Button-1>", lambda _e, v=var: v.set(not v.get()))
 
+            # 紧凑徽章组
+            badges = tk.Frame(top, bg=COLORS["card"])
+            badges.pack(side="right")
+            if d.is_system:
+                tk.Label(
+                    badges,
+                    text="系统盘",
+                    bg=COLORS["warning_soft"],
+                    fg=COLORS["warning"],
+                    padx=8,
+                    pady=2,
+                    font=(FONT_FAMILY, 8, "bold"),
+                ).pack(side="left", padx=(0, 6))
             tk.Label(
-                top,
-                text=d.summary_tag,
-                bg=COLORS["badge_bg"],
-                fg=COLORS["accent_hover"],
+                badges,
+                text=f"{d.media_type} · {d.bus_type} · {d.filesystem}",
+                bg=COLORS["primary_soft"],
+                fg=COLORS["primary"],
                 padx=8,
                 pady=2,
-                font=(FONT_FAMILY, 9),
-            ).pack(side="right")
+                font=(FONT_FAMILY, 8, "bold"),
+            ).pack(side="left")
 
-            bl_text = (
-                "已启用 BitLocker"
-                if d.bitlocker_status in ("On", "1")
-                else ("未加密" if d.bitlocker_status in ("Off", "0") else f"BitLocker: {d.bitlocker_status}")
-            )
-            info_line = (
-                f"可用空间（待覆写区域）: {format_bytes(d.free_bytes)} / "
-                f"总容量: {format_bytes(d.total_bytes)}  |  {bl_text}"
-            )
+            # 可视化容量条
+            used_ratio = d.used_bytes / d.total_bytes if d.total_bytes > 0 else 0.0
+            DiskSpaceBar(card, used_ratio, bg_parent=COLORS["card"]).pack(fill="x", pady=(0, 6))
+
+            meta = tk.Frame(card, bg=COLORS["card"])
+            meta.pack(fill="x")
             tk.Label(
-                card,
-                text=info_line,
-                bg=COLORS["surface_alt"],
-                fg=COLORS["text_muted"],
+                meta,
+                text=f"待覆写空闲空间 {format_bytes(d.free_bytes)}  /  总容量 {format_bytes(d.total_bytes)}",
+                bg=COLORS["card"],
+                fg=COLORS["text_secondary"],
                 font=(FONT_FAMILY, 9),
-            ).pack(anchor="w", padx=(24, 0), pady=(4, 0))
+            ).pack(side="left")
+
+            hw_str = d.disk_model if d.disk_model != "Unknown" else ""
+            bl_str = (
+                "BitLocker 已保护"
+                if d.bitlocker_status in ("On", "1")
+                else ("BitLocker 未开启" if d.bitlocker_status in ("Off", "0") else "")
+            )
+            right_note = "  ·  ".join(x for x in (hw_str, bl_str) if x)
+            if right_note:
+                tk.Label(
+                    meta,
+                    text=right_note,
+                    bg=COLORS["card"],
+                    fg=COLORS["text_muted"],
+                    font=(FONT_FAMILY, 8),
+                ).pack(side="right")
 
     def _refresh_audit(self) -> None:
-        for child in self.audit_container.winfo_children():
+        for child in self.audit_scroll.inner.winfo_children():
             child.destroy()
         for item in run_presale_audit():
-            row = tk.Frame(self.audit_container, bg=COLORS["surface_alt"], padx=10, pady=7)
-            row.pack(fill="x", pady=3)
-            icon = "✓" if item.status == "OK" else "⚠"
-            color = COLORS["success"] if item.status == "OK" else COLORS["warning"]
+            row = tk.Frame(self.audit_scroll.inner, bg=COLORS["card_subtle"], padx=12, pady=10)
+            row.pack(fill="x", pady=4)
+
+            is_ok = item.status == "OK"
+            badge_bg = COLORS["success_soft"] if is_ok else COLORS["warning_soft"]
+            badge_fg = COLORS["success"] if is_ok else COLORS["warning"]
+            badge_txt = "✓ 正常" if is_ok else "! 建议处理"
+
+            top = tk.Frame(row, bg=COLORS["card_subtle"])
+            top.pack(fill="x")
             tk.Label(
-                row,
-                text=f"{icon} {item.title}",
-                bg=COLORS["surface_alt"],
-                fg=color,
+                top,
+                text=item.title,
+                bg=COLORS["card_subtle"],
+                fg=COLORS["text"],
                 font=(FONT_FAMILY, 10, "bold"),
-            ).pack(anchor="w")
+            ).pack(side="left")
+            tk.Label(
+                top,
+                text=badge_txt,
+                bg=badge_bg,
+                fg=badge_fg,
+                padx=8,
+                pady=2,
+                font=(FONT_FAMILY, 8, "bold"),
+            ).pack(side="right")
+
             tk.Label(
                 row,
                 text=item.detail,
-                bg=COLORS["surface_alt"],
-                fg=COLORS["text_muted"],
-                wraplength=920,
+                bg=COLORS["card_subtle"],
+                fg=COLORS["text_secondary"],
+                wraplength=700,
                 justify="left",
                 font=(FONT_FAMILY, 9),
-            ).pack(anchor="w", padx=(18, 0))
+            ).pack(anchor="w", pady=(4, 0))
 
     # ------------------------------------------------------------------
-    # 文件粉碎机列表操作
+    # 文件粉碎机列表管理
     # ------------------------------------------------------------------
+    def _render_shred_list(self) -> None:
+        for child in self.shred_scroll.inner.winfo_children():
+            child.destroy()
+        self.lbl_shred_count.configure(text=f"{len(self._shred_targets)} 项待粉碎")
+
+        if not self._shred_targets:
+            empty = tk.Frame(self.shred_scroll.inner, bg=COLORS["card_subtle"], pady=65)
+            empty.pack(fill="both", expand=True)
+            tk.Label(
+                empty,
+                text="暂无待粉碎项目",
+                bg=COLORS["card_subtle"],
+                fg=COLORS["text_secondary"],
+                font=(FONT_FAMILY, 11, "bold"),
+            ).pack()
+            tk.Label(
+                empty,
+                text="点击左上角「添加文件 / 文件夹」，或集成右键菜单后直接在资源管理器右键调用",
+                bg=COLORS["card_subtle"],
+                fg=COLORS["text_muted"],
+                font=(FONT_FAMILY, 9),
+            ).pack(pady=(4, 0))
+            return
+
+        for p in self._shred_targets:
+            row = tk.Frame(self.shred_scroll.inner, bg=COLORS["card"], padx=12, pady=8)
+            row.pack(fill="x", padx=6, pady=3)
+            icon = "📁" if p.is_dir() else "📄"
+            tk.Label(
+                row,
+                text=f"{icon}  {p}",
+                bg=COLORS["card"],
+                fg=COLORS["text"],
+                font=(FONT_FAMILY, 9),
+                anchor="w",
+            ).pack(side="left", fill="x", expand=True)
+            PillButton(
+                row,
+                text="移除",
+                variant="ghost",
+                width=56,
+                height=26,
+                font_size=8,
+                bold=False,
+                command=lambda target=p: self._remove_shred_path(target),
+                bg_parent=COLORS["card"],
+            ).pack(side="right")
+
     def _add_shred_files(self) -> None:
         files = filedialog.askopenfilenames(title="选择要永久粉碎的文件")
         for f in files:
@@ -834,7 +1148,7 @@ class CleanSlateApp:
                 continue
             if p not in self._shred_targets:
                 self._shred_targets.append(p)
-                self.shred_listbox.insert("end", str(p))
+        self._render_shred_list()
 
     def _add_shred_folder(self) -> None:
         folder = filedialog.askdirectory(title="选择要永久粉碎的文件夹")
@@ -846,21 +1160,61 @@ class CleanSlateApp:
             return
         if p not in self._shred_targets:
             self._shred_targets.append(p)
-            self.shred_listbox.insert("end", f"[目录] {p}")
+        self._render_shred_list()
 
-    def _remove_shred_selected(self) -> None:
-        idxs = list(self.shred_listbox.curselection())
-        for idx in reversed(idxs):
-            self.shred_listbox.delete(idx)
-            del self._shred_targets[idx]
+    def _remove_shred_path(self, target: Path) -> None:
+        if target in self._shred_targets:
+            self._shred_targets.remove(target)
+        self._render_shred_list()
 
     def _clear_shred_list(self) -> None:
-        self.shred_listbox.delete(0, "end")
         self._shred_targets.clear()
+        self._render_shred_list()
+
+    def _load_initial_shred_paths(self, paths: list[Path]) -> None:
+        added = 0
+        for raw in paths:
+            p = Path(raw).resolve()
+            if not p.exists():
+                continue
+            if is_protected_path(p):
+                messagebox.showwarning("安全拦截", f"系统保护路径禁止粉碎：\n{p}")
+                continue
+            if p not in self._shred_targets:
+                self._shred_targets.append(p)
+                added += 1
+        self._render_shred_list()
+        if added > 0:
+            self._switch_page("shredder")
+            self._append_log(f"已预加载 {added} 个待粉碎项目，请确认后执行。")
+
+    def _ctx_menu_button_text(self) -> str:
+        return "✓ 已集成右键菜单" if is_context_menu_installed() else "+ 集成右键粉碎菜单"
+
+    def _toggle_context_menu(self) -> None:
+        if is_context_menu_installed():
+            ok, msg = uninstall_context_menu()
+        else:
+            ok, msg = install_context_menu()
+        self.btn_ctx_menu.set_text(self._ctx_menu_button_text())
+        self._append_log(msg)
+        if not ok:
+            messagebox.showerror("右键菜单设置失败", msg)
+        else:
+            messagebox.showinfo("右键菜单设置", msg)
 
     # ------------------------------------------------------------------
-    # 任务调度与执行
+    # 日志抽屉 & 报告导出 & 线程任务调度
     # ------------------------------------------------------------------
+    def _toggle_log_drawer(self) -> None:
+        self._log_visible = not self._log_visible
+        if self._log_visible:
+            self.log_drawer.pack(fill="x")
+            self.btn_log_toggle.set_text("收起日志 ▴")
+        else:
+            self.log_drawer.pack_forget()
+            self.btn_log_toggle.set_text("详情日志 ▾")
+
     def _elevate_self(self) -> None:
         if relaunch_as_admin():
             self.root.destroy()
@@ -873,23 +1227,72 @@ class CleanSlateApp:
         if not ok:
             messagebox.showerror("无法打开", msg)
 
+    def _record_report(
+        self,
+        category: str,
+        target: str,
+        method: str,
+        success: bool,
+        bytes_processed: int = 0,
+        files_processed: int = 0,
+        verified: bool = False,
+        summary: str = "",
+        details: list[str] | None = None,
+    ) -> None:
+        with self._report_lock:
+            self._report.add_entry(
+                category=category,
+                target=target,
+                method=method,
+                success=success,
+                bytes_processed=bytes_processed,
+                files_processed=files_processed,
+                verified=verified,
+                summary=summary,
+                details=details or [],
+            )
+
+    def _export_report_dialog(self) -> None:
+        out_file = filedialog.asksaveasfilename(
+            title="导出防篡改数据擦除审计证书",
+            defaultextension=".html",
+            initialfile="CleanSlate_擦除审计证书.html",
+            filetypes=[
+                ("HTML 可打印审计证书 (*.html)", "*.html"),
+                ("Markdown 报告 (*.md)", "*.md"),
+                ("JSON 校验数据 (*.json)", "*.json"),
+            ],
+        )
+        if not out_file:
+            return
+        ext = Path(out_file).suffix.lower()
+        with self._report_lock:
+            if ext == ".json":
+                saved = self._report.export_json(out_file, self._drives)
+            elif ext == ".md":
+                saved = self._report.export_markdown(out_file, self._drives)
+            else:
+                saved = self._report.export_html(out_file, self._drives)
+        self._append_log(f"已导出防篡改擦除审计证书: {saved}")
+        messagebox.showinfo("导出成功", f"已生成带 SHA-256 防篡改指纹的审计证书：\n{saved}")
+
     def _set_busy(self, busy: bool) -> None:
         self._is_busy = busy
         state = "disabled" if busy else "normal"
-        self.btn_run_one_stop.configure(state=state)
-        self.btn_run_free_wipe.configure(state=state)
-        self.btn_run_shred.configure(state=state)
-        self.btn_sys_harden.configure(state=state)
-        self.btn_cancel.configure(state="normal" if busy else "disabled")
+        self.btn_run_one_stop.configure_state(state)
+        self.btn_run_free_wipe.configure_state(state)
+        self.btn_run_shred.configure_state(state)
+        self.btn_sys_harden.configure_state(state)
+        self.btn_cancel.configure_state("normal" if busy else "disabled")
 
     def _run_background(self, task_name: str, worker: Callable[[], None]) -> None:
         if self._is_busy:
-            messagebox.showinfo("任务进行中", "当前已有擦除任务在运行，请等待完成或先取消。")
+            messagebox.showinfo("任务进行中", "当前已有擦除任务正在执行，请等待完成或先取消。")
             return
         self._cancel_event.clear()
         self._set_busy(True)
-        self.progress_var.set(0.0)
-        self.lbl_phase.configure(text=f"正在执行：{task_name}...")
+        self.progressbar.set(0.0)
+        self.lbl_phase.configure(text=f"正在执行：{task_name}")
         self.lbl_metrics.configure(text="")
         self._append_log(f"=== 开始任务：{task_name} ===")
 
@@ -909,7 +1312,7 @@ class CleanSlateApp:
         if self._is_busy:
             self._cancel_event.set()
             self._append_log("正在安全中止任务并清理临时占位文件，请稍候...")
-            self.btn_cancel.configure(state="disabled")
+            self.btn_cancel.configure_state("disabled")
 
     def _emit_progress(self, prog: WipeProgress) -> None:
         self._ui_queue.put(("progress", prog))
@@ -928,14 +1331,14 @@ class CleanSlateApp:
             while True:
                 kind, payload = self._ui_queue.get_nowait()
                 if kind == "progress" and isinstance(payload, WipeProgress):
-                    self.progress_var.set(payload.percent)
-                    self.lbl_phase.configure(text=f"{payload.phase}：{payload.message}")
+                    self.progressbar.set(payload.percent)
+                    self.lbl_phase.configure(text=payload.phase)
                     if payload.speed_bps > 0:
                         speed_mb = payload.speed_bps / (1024 * 1024)
                         eta_s = int(payload.eta_seconds)
                         m, s = divmod(eta_s, 60)
                         self.lbl_metrics.configure(
-                            text=f"{payload.percent:.1f}%  |  {speed_mb:.1f} MB/s  |  预计剩余 {m:02d}:{s:02d}"
+                            text=f"{payload.percent:.1f}% · {speed_mb:.1f} MB/s · 剩余 {m:02d}:{s:02d}"
                         )
                     else:
                         self.lbl_metrics.configure(text=f"{payload.percent:.1f}%")
@@ -943,7 +1346,7 @@ class CleanSlateApp:
                     self._append_log(str(payload))
                 elif kind == "done":
                     self._set_busy(False)
-                    self.progress_var.set(100.0)
+                    self.progressbar.set(100.0)
                     self.lbl_phase.configure(text=f"已完成：{payload}")
                     self._append_log(f"=== 任务完成：{payload} ===")
                     self._refresh_privacy_scan()
@@ -951,13 +1354,13 @@ class CleanSlateApp:
                     self._refresh_audit()
                 elif kind == "cancelled":
                     self._set_busy(False)
-                    self.progress_var.set(0.0)
-                    self.lbl_phase.configure(text=f"已安全取消：{payload}")
+                    self.progressbar.set(0.0)
+                    self.lbl_phase.configure(text=f"已取消：{payload}")
                     self._append_log(f"=== 已取消并释放临时空间：{payload} ===")
                     self._refresh_drives()
                 elif kind == "error":
                     self._set_busy(False)
-                    self.lbl_phase.configure(text="任务出现异常")
+                    self.lbl_phase.configure(text="执行异常")
                     self._append_log(f"[错误] {payload}")
                     messagebox.showerror("执行异常", str(payload))
         except queue.Empty:
@@ -976,26 +1379,38 @@ class CleanSlateApp:
         do_pagefile: bool,
         do_clip_dns: bool,
         drive_letters: list[str],
+        do_mru: bool = True,
     ) -> None:
-        if do_recycle:
-            _, msg = empty_recycle_bin()
-            self._emit_log(msg)
-        if do_vss:
-            _, msg = delete_shadow_copies()
-            self._emit_log(msg)
+        hardening_logs: list[str] = []
+        all_ok = True
+        for enabled, fn in (
+            (do_recycle, empty_recycle_bin),
+            (do_vss, delete_shadow_copies),
+            (do_hiber, disable_hibernation),
+            (do_pagefile, enable_clear_pagefile_at_shutdown),
+            (do_mru, clean_explorer_mru_traces),
+            (do_clip_dns, flush_dns_and_clipboard),
+        ):
+            if enabled:
+                ok, msg = fn()
+                all_ok = all_ok and ok
+                hardening_logs.append(msg)
+                self._emit_log(msg)
         if do_usn:
             for dl in drive_letters:
-                _, msg = purge_usn_journal(dl)
+                ok, msg = purge_usn_journal(dl)
+                all_ok = all_ok and ok
+                hardening_logs.append(msg)
                 self._emit_log(msg)
-        if do_hiber:
-            _, msg = disable_hibernation()
-            self._emit_log(msg)
-        if do_pagefile:
-            _, msg = enable_clear_pagefile_at_shutdown()
-            self._emit_log(msg)
-        if do_clip_dns:
-            _, msg = flush_dns_and_clipboard()
-            self._emit_log(msg)
+        if hardening_logs:
+            self._record_report(
+                category="系统级防恢复加固",
+                target=", ".join(f"{dl}:" for dl in drive_letters) or "本机系统",
+                method="VSS / USN / MRU / Pagefile / Hibernation",
+                success=all_ok,
+                summary=f"执行 {len(hardening_logs)} 项系统级防恢复清理",
+                details=hardening_logs,
+            )
 
     def _start_one_stop_cleanup(self) -> None:
         selected_items = [
@@ -1007,8 +1422,8 @@ class CleanSlateApp:
         if running:
             proceed = messagebox.askyesno(
                 "检测到软件正在运行",
-                f"以下软件当前正在运行：{', '.join(running)}\n"
-                "若不关闭，其正在占用的数据文件可能无法彻底粉碎。\n\n是否仍继续执行？",
+                f"以下软件正在运行：{', '.join(running)}\n"
+                "建议先关闭后再清理，否则部分占用中的文件可能跳过。\n\n是否仍继续执行？",
             )
             if not proceed:
                 return
@@ -1017,17 +1432,16 @@ class CleanSlateApp:
         total_bytes = sum(it.size_bytes for it in selected_items)
         has_backup_warn = any(it.requires_backup_warning for it in selected_items)
         warn_extra = (
-            "\n\n⚠ 注意：您勾选了包含密钥/聊天记录/个人目录的高敏项目，请确认已迁移至新电脑！"
+            "\n\n⚠ 注意：您勾选了密钥、聊天记录或个人文件夹，请确保已迁移至新电脑！"
             if has_backup_warn
             else ""
         )
 
-        ok = messagebox.askyesno(
+        if not messagebox.askyesno(
             "不可逆粉碎确认",
-            f"即将永久粉碎 {len(selected_items)} 项隐私数据（共 {total_files} 个文件，{format_bytes(total_bytes)}），"
-            f"并执行所选系统防恢复加固。{warn_extra}\n\n数据一经粉碎将无法恢复，确定继续？",
-        )
-        if not ok:
+            f"即将永久粉碎 {len(selected_items)} 项隐私数据（{total_files} 个文件，{format_bytes(total_bytes)}）"
+            f"并执行所选系统加固。{warn_extra}\n\n数据粉碎后无法恢复，是否继续？",
+        ):
             return
 
         method = WipeMethod(self.one_stop_method_var.get())
@@ -1036,6 +1450,7 @@ class CleanSlateApp:
         do_usn = self.var_sys_usn.get()
         do_hiber = self.var_sys_hiber.get()
         do_pagefile = self.var_sys_pagefile.get()
+        do_mru = self.var_sys_mru.get()
         do_clip_dns = self.var_sys_clip_dns.get()
         fixed_letters = [d.letter for d in self._drives if d.drive_type == "Fixed"]
 
@@ -1051,9 +1466,27 @@ class CleanSlateApp:
                 self._emit_log(res.summary)
                 for err in res.errors[:10]:
                     self._emit_log(f"  [跳过] {err}")
+                self._record_report(
+                    category="隐私痕迹粉碎",
+                    target=f"{len(selected_items)} 类隐私目录",
+                    method=method.value,
+                    success=res.success,
+                    bytes_processed=res.bytes_processed,
+                    files_processed=res.files_processed,
+                    verified=res.verified,
+                    summary=res.summary,
+                    details=[it.name for it in selected_items],
+                )
 
             self._run_selected_system_hardening(
-                do_recycle, do_vss, do_usn, do_hiber, do_pagefile, do_clip_dns, fixed_letters
+                do_recycle,
+                do_vss,
+                do_usn,
+                do_hiber,
+                do_pagefile,
+                do_clip_dns,
+                fixed_letters,
+                do_mru=do_mru,
             )
 
         self._run_background("一站式隐私粉碎与系统加固", _worker)
@@ -1066,19 +1499,23 @@ class CleanSlateApp:
             messagebox.showinfo("未选择分区", "请至少勾选一个需要擦除空闲空间的磁盘分区。")
             return
 
+        method = WipeMethod(self.free_method_var.get())
+        ssd_warn = is_multipass_ssd_warning(any(d.is_ssd for d in selected_drives), method)
+        if ssd_warn:
+            if not messagebox.askyesno("SSD 闪存提示", f"{ssd_warn}\n\n是否仍继续使用多轮覆写？"):
+                return
+
         total_free = sum(d.free_bytes for d in selected_drives)
         names = ", ".join(f"{d.letter}:" for d in selected_drives)
-        ok = messagebox.askyesno(
+        if not messagebox.askyesno(
             "确认开始深度防恢复擦除",
-            f"即将对分区 [{names}] 的空闲空间进行覆写（总待覆写约 {format_bytes(total_free)}）。\n\n"
+            f"即将覆写分区 [{names}] 的空闲空间（约 {format_bytes(total_free)}）。\n\n"
             "• 现有系统与文件不会被删除\n"
-            "• 写入期间磁盘可用空间会短暂减少，完成后自动完整恢复\n"
-            "• SSD 分区将在覆写后自动执行 TRIM 物理擦除\n\n是否开始？",
-        )
-        if not ok:
+            "• 完成后磁盘可用空间将完整自动归还\n"
+            "• SSD 分区会自动执行 TRIM 物理擦除\n\n是否开始？",
+        ):
             return
 
-        method = WipeMethod(self.free_method_var.get())
         scrub_mft = self.var_scrub_mft.get()
         auto_trim = self.var_auto_trim.get()
         wipe_vss_usn = self.var_wipe_vss_usn.get()
@@ -1107,20 +1544,29 @@ class CleanSlateApp:
                     self._emit_log(f"  • {det}")
                 for err in res.errors:
                     self._emit_log(f"  [提示] {err}")
+                self._record_report(
+                    category="空闲空间防恢复擦除",
+                    target=f"{d.letter}: ({d.media_type}/{d.bus_type})",
+                    method=method.value,
+                    success=res.success,
+                    bytes_processed=res.bytes_processed,
+                    verified=res.verified,
+                    summary=res.summary,
+                    details=res.details,
+                )
 
-        self._run_background(f"磁盘空闲空间防恢复擦除 ({names})", _worker)
+        self._run_background(f"空闲空间深擦 ({names})", _worker)
 
     def _start_custom_shred(self) -> None:
         if not self._shred_targets:
             messagebox.showinfo("列表为空", "请先添加需要彻底粉碎的文件或文件夹。")
             return
         targets = list(self._shred_targets)
-        ok = messagebox.askyesno(
+        if not messagebox.askyesno(
             "永久粉碎确认",
-            f"确定要彻底粉碎列表中的 {len(targets)} 个文件/目录吗？\n\n"
-            "此操作会覆写磁盘扇区并混淆文件名，完成后无法通过任何恢复工具找回！",
-        )
-        if not ok:
+            f"确定要彻底粉碎列表中的 {len(targets)} 个项目吗？\n\n"
+            "完成后无法通过回收站或数据恢复软件找回。",
+        ):
             return
         method = WipeMethod(self.shred_method_var.get())
 
@@ -1134,7 +1580,16 @@ class CleanSlateApp:
             self._emit_log(res.summary)
             for err in res.errors[:10]:
                 self._emit_log(f"  [跳过] {err}")
-            self._ui_queue.put(("log", "提示：如需抹除历史碎片痕迹，建议再去「2. 重置后防恢复深擦」擦除空闲空间。"))
+            self._record_report(
+                category="自定义文件粉碎",
+                target=f"{len(targets)} 个用户指定项目",
+                method=method.value,
+                success=res.success,
+                bytes_processed=res.bytes_processed,
+                files_processed=res.files_processed,
+                verified=res.verified,
+                summary=res.summary,
+            )
 
         self._clear_shred_list()
         self._run_background("自定义文件强力粉碎", _worker)
@@ -1144,7 +1599,7 @@ class CleanSlateApp:
 
         def _worker() -> None:
             self._run_selected_system_hardening(
-                True, True, True, True, True, True, fixed_letters
+                True, True, True, True, True, True, fixed_letters, do_mru=True
             )
 
         self._run_background("系统级防恢复加固", _worker)
@@ -1152,7 +1607,7 @@ class CleanSlateApp:
     def _on_close(self) -> None:
         if self._is_busy:
             if not messagebox.askyesno(
-                "任务运行中", "当前仍有擦除任务正在执行，强制退出将中止任务并清理临时文件。确认退出？"
+                "任务运行中", "当前仍有擦除任务正在执行，退出将中止并清理临时文件。确认退出？"
             ):
                 return
             self._cancel_event.set()
@@ -1162,6 +1617,6 @@ class CleanSlateApp:
         self.root.mainloop()
 
 
-def launch_gui() -> None:
-    app = CleanSlateApp()
+def launch_gui(initial_shred_paths: list[Path] | None = None) -> None:
+    app = CleanSlateApp(initial_shred_paths=initial_shred_paths)
     app.run()

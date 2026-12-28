@@ -36,16 +36,29 @@ _SHRED_CHUNK_BYTES = 1 * _MB
 class WipeMethod(str, Enum):
     """擦除覆写标准。"""
 
-    ZERO = "zero"          # NIST SP 800-88 Clear: 单轮 0x00（推荐用于 SSD 与现代 HDD）
-    RANDOM = "random"      # 单轮密码学随机数据（抗数据雕刻工具，速度快）
-    DOD_3PASS = "dod3"     # DoD 5220.22-M: 3 轮（0x00 -> 0xFF -> 随机），适合老式机械硬盘
+    ZERO = "zero"              # NIST SP 800-88 Clear: 单轮 0x00（推荐用于 SSD 与现代 HDD）
+    RANDOM = "random"          # 单轮密码学随机数据（抗数据雕刻工具，速度快）
+    DOD_3PASS = "dod3"         # DoD 5220.22-M: 3 轮（0x00 -> 0xFF -> 随机），适合机械硬盘
+    SCHNEIER_7PASS = "schneier7"  # Bruce Schneier 7 轮高强度覆写（仅推荐高敏机械硬盘）
 
 
 WIPE_METHOD_LABELS: dict[WipeMethod, str] = {
     WipeMethod.ZERO: "NIST SP 800-88 单轮清零（推荐，SSD/HDD 通用，最快）",
     WipeMethod.RANDOM: "单轮高熵随机覆写（有效对抗文件特征雕刻恢复）",
-    WipeMethod.DOD_3PASS: "DoD 5220.22-M 三轮深度覆写（0x00 / 0xFF / 随机，耗时约3倍）",
+    WipeMethod.DOD_3PASS: "DoD 5220.22-M 三轮深度覆写（0x00 / 0xFF / 随机，适合机械盘）",
+    WipeMethod.SCHNEIER_7PASS: "Schneier 7 轮军规级覆写（0xFF / 0x00 / 5轮随机，耗时约7倍）",
 }
+
+
+def is_multipass_ssd_warning(has_ssd: bool, method: WipeMethod) -> str | None:
+    """若在 SSD 上选择了多轮覆写，返回闪存损耗与磨损均衡提示。"""
+    if has_ssd and method in (WipeMethod.DOD_3PASS, WipeMethod.SCHNEIER_7PASS):
+        return (
+            "检测到目标包含 SSD 固态硬盘：多轮覆写会显著增加闪存写入损耗，"
+            "由于主控磨损均衡，多轮未必比「单轮清零 + SSD TRIM」更安全。"
+            "若追求极致防护，建议改用「NIST 单轮清零 + TRIM」并配合 BitLocker。"
+        )
+    return None
 
 
 class WipeCancelledError(Exception):
@@ -74,6 +87,11 @@ class OperationResult:
     summary: str
     details: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    bytes_processed: int = 0
+    files_processed: int = 0
+    verified: bool = False
+    mft_scrubbed: int = 0
+    trim_executed: bool = False
 
 
 ProgressCallback = Callable[[WipeProgress], None]
@@ -92,7 +110,96 @@ def _get_pass_specs(method: WipeMethod) -> list[str]:
         return ["random"]
     if method == WipeMethod.DOD_3PASS:
         return ["zero", "one", "random"]
+    if method == WipeMethod.SCHNEIER_7PASS:
+        return ["one", "zero", "random", "random", "random", "random", "random"]
     return ["zero"]
+
+
+class _WIN32_FIND_STREAM_DATA(ctypes.Structure):
+    _fields_ = [
+        ("StreamSize", ctypes.c_int64),
+        ("cStreamName", ctypes.c_wchar * 296),
+    ]
+
+
+def enumerate_ntfs_streams(file_path: Path) -> list[str]:
+    """枚举 NTFS 文件上的非默认备用数据流（ADS），返回如 ':Zone.Identifier:$DATA' 列表。"""
+    if os.name != "nt":
+        return []
+    kernel32 = ctypes.windll.kernel32
+    find_first = getattr(kernel32, "FindFirstStreamW", None)
+    find_next = getattr(kernel32, "FindNextStreamW", None)
+    find_close = getattr(kernel32, "FindClose", None)
+    if not (find_first and find_next and find_close):
+        return []
+
+    find_first.restype = ctypes.c_void_p
+    data = _WIN32_FIND_STREAM_DATA()
+    invalid_handle = ctypes.c_void_p(-1).value
+    handle = find_first(ctypes.c_wchar_p(str(file_path)), 0, ctypes.byref(data), 0)
+    if handle is None or handle == invalid_handle:
+        return []
+
+    streams: list[str] = []
+    try:
+        while True:
+            name = data.cStreamName
+            # 排除主数据流 '::$DATA'
+            if name and name.upper() != "::$DATA":
+                streams.append(name)
+            if not find_next(ctypes.c_void_p(handle), ctypes.byref(data)):
+                break
+    finally:
+        find_close(ctypes.c_void_p(handle))
+    return streams
+
+
+def _shred_ntfs_ads(file_path: Path, method: WipeMethod) -> int:
+    """覆写并清除文件附带的 NTFS 备用数据流（如 Zone.Identifier 下载来源痕迹）。"""
+    streams = enumerate_ntfs_streams(file_path)
+    if not streams:
+        return 0
+    cleared = 0
+    passes = _get_pass_specs(method)
+    for stream_suffix in streams:
+        # 去掉末尾 ':$DATA' 构造 stream 路径，例如 C:\a.txt:Zone.Identifier
+        clean_suffix = stream_suffix
+        if clean_suffix.upper().endswith(":$DATA"):
+            clean_suffix = clean_suffix[:-6]
+        ads_path = f"{file_path}{clean_suffix}"
+        try:
+            size = os.path.getsize(ads_path)
+            if size > 0:
+                with open(ads_path, "r+b", buffering=0) as fh:
+                    for pat in passes:
+                        fh.seek(0)
+                        buf = (
+                            b"\x00" * size
+                            if pat == "zero"
+                            else (b"\xff" * size if pat == "one" else os.urandom(size))
+                        )
+                        fh.write(buf)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+            if ctypes.windll.kernel32.DeleteFileW(ctypes.c_wchar_p(ads_path)):
+                cleared += 1
+        except OSError:
+            pass
+    return cleared
+
+
+def _spot_check_file_pattern(fh, file_size: int, pattern: str) -> bool:
+    """抽样回读文件首/中/尾字节，校验确定性覆写模式（zero/one）是否真正落盘。"""
+    if file_size <= 0 or pattern not in ("zero", "one"):
+        return True
+    expected = 0x00 if pattern == "zero" else 0xFF
+    sample_offsets = sorted({0, max(0, file_size // 2 - 32), max(0, file_size - 64)})
+    for off in sample_offsets:
+        fh.seek(off)
+        chunk = fh.read(min(64, file_size - off))
+        if not chunk or any(b != expected for b in chunk):
+            return False
+    return True
 
 
 def _generate_chunk(pattern: str, size: int, zero_buf: bytearray, one_buf: bytearray) -> memoryview:
@@ -147,14 +254,18 @@ def shred_file(
     progress_cb: Optional[ProgressCallback] = None,
     bytes_offset: int = 0,
     total_batch_bytes: int = 0,
+    verify: bool = True,
 ) -> int:
-    """安全粉碎单个文件并清除其文件名目录项，返回该文件大小。"""
+    """安全粉碎单个文件（含 NTFS 备用数据流 ADS）并清除其文件名目录项，返回该文件大小。"""
     _check_cancel(cancel_event)
     resolved = assert_safe_to_shred(file_path)
     if not resolved.exists() or not resolved.is_file():
         return 0
 
     _clear_readonly_attrs(resolved)
+    # 先覆写并清除 NTFS 备用数据流（如 Zone.Identifier 等隐藏元数据）
+    _shred_ntfs_ads(resolved, method)
+
     file_size = resolved.stat().st_size
     passes = _get_pass_specs(method)
 
@@ -163,6 +274,7 @@ def shred_file(
 
     if file_size > 0:
         with open(resolved, "r+b", buffering=0) as fh:
+            last_pattern = passes[-1]
             for pass_idx, pattern in enumerate(passes, start=1):
                 _check_cancel(cancel_event)
                 fh.seek(0)
@@ -191,6 +303,9 @@ def shred_file(
                         )
                 fh.flush()
                 os.fsync(fh.fileno())
+            if verify and last_pattern in ("zero", "one"):
+                if not _spot_check_file_pattern(fh, file_size, last_pattern):
+                    raise OSError(f"覆写校验失败，回读数据与 {last_pattern} 不一致: {resolved}")
             # 截断文件长度为 0 并同步落盘
             fh.seek(0)
             fh.truncate(0)
@@ -303,7 +418,14 @@ def shred_paths(
     summary = f"已完成安全粉碎：共处理 {shredded_count} 个文件" + (
         f"，{len(errors)} 项跳过/失败" if errors else ""
     )
-    return OperationResult(success=ok, summary=summary, errors=errors)
+    return OperationResult(
+        success=ok,
+        summary=summary,
+        errors=errors,
+        bytes_processed=bytes_done,
+        files_processed=shredded_count,
+        verified=ok,
+    )
 
 
 def run_ssd_trim(drive_letter: str) -> tuple[bool, str]:
@@ -445,6 +567,9 @@ def wipe_free_space(
     details: list[str] = []
     errors: list[str] = []
     bytes_written_total = 0
+    mft_scrubbed_total = 0
+    trim_executed = False
+    verified_wipe = True
     start_time = time.monotonic()
 
     try:
@@ -505,6 +630,11 @@ def wipe_free_space(
                                 )
                         fh.flush()
                         os.fsync(fh.fileno())
+                    # 对确定性模式执行样本回读校验（验证真实落盘）
+                    if pattern in ("zero", "one") and written_in_file > 0:
+                        with open(tmp_file, "rb") as vfh:
+                            if not _spot_check_file_pattern(vfh, written_in_file, pattern):
+                                verified_wipe = False
             finally:
                 # 每轮结束立即释放空间，以便下一轮继续写入或恢复磁盘容量
                 for fp in pass_files:
@@ -517,13 +647,13 @@ def wipe_free_space(
 
         if scrub_mft:
             _check_cancel(cancel_event)
-            scrubbed = scrub_mft_entries(
+            mft_scrubbed_total = scrub_mft_entries(
                 staging_dir,
                 max_files=mft_file_limit,
                 cancel_event=cancel_event,
                 progress_cb=progress_cb,
             )
-            details.append(f"已刷写 {scrubbed} 个 NTFS MFT 小文件/文件名残留槽位")
+            details.append(f"已刷写 {mft_scrubbed_total} 个 NTFS MFT 小文件/文件名残留槽位")
 
     finally:
         # 无论成功、取消或异常，必须确保清理全部临时文件
@@ -534,6 +664,7 @@ def wipe_free_space(
         drive_letter = str(target_root).rstrip(":\\")
         if len(drive_letter) == 1:
             trim_ok, trim_msg = run_ssd_trim(drive_letter)
+            trim_executed = trim_ok
             details.append(trim_msg)
             if not trim_ok:
                 errors.append(trim_msg)
@@ -555,6 +686,10 @@ def wipe_free_space(
         summary=f"{target_root} 空闲空间擦除完成（共写入 {bytes_written_total / (1024**3):.2f} GB）",
         details=details,
         errors=errors,
+        bytes_processed=bytes_written_total,
+        verified=verified_wipe,
+        mft_scrubbed=mft_scrubbed_total,
+        trim_executed=trim_executed,
     )
 
 
@@ -690,3 +825,62 @@ def flush_dns_and_clipboard() -> tuple[bool, str]:
     except Exception:
         pass
     return True, "已清空系统剪贴板与 DNS 缓存"
+
+
+def clean_explorer_mru_traces() -> tuple[bool, str]:
+    """清理 Windows 注册表中的历史访问路径/搜索/运行 MRU 痕迹（HKCU，无需管理员权限）。"""
+    if os.name != "nt":
+        return False, "仅支持 Windows"
+    import winreg
+
+    target_keys = [
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\WordWheelQuery",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSavePidlMRU",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\LastVisitedPidlMRU",
+    ]
+
+    def _delete_tree(hive, subkey: str) -> int:
+        removed = 0
+        try:
+            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_ALL_ACCESS) as key:
+                # 枚举并递归删除子键
+                subkeys: list[str] = []
+                i = 0
+                while True:
+                    try:
+                        subkeys.append(winreg.EnumKey(key, i))
+                        i += 1
+                    except OSError:
+                        break
+                for sk in subkeys:
+                    removed += _delete_tree(hive, f"{subkey}\\{sk}")
+                # 删除所有键值（保留默认空值）
+                vals: list[str] = []
+                j = 0
+                while True:
+                    try:
+                        vname, _, _ = winreg.EnumValue(key, j)
+                        vals.append(vname)
+                        j += 1
+                    except OSError:
+                        break
+                for vn in vals:
+                    try:
+                        winreg.DeleteValue(key, vn)
+                        removed += 1
+                    except OSError:
+                        pass
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        return removed
+
+    total_cleaned = 0
+    for tk_path in target_keys:
+        total_cleaned += _delete_tree(winreg.HKEY_CURRENT_USER, tk_path)
+
+    return True, f"已清理 Windows 注册表访问/搜索历史 (MRU) 共 {total_cleaned} 条记录"

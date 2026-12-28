@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from cleanslate import __app_name__, __version__
+from cleanslate.audit_report import ErasureReport
 from cleanslate.disk_info import format_bytes, list_drives
 from cleanslate.system_reset import run_presale_audit
 from cleanslate.wipe_engine import WipeMethod, shred_paths, wipe_free_space
@@ -27,13 +28,24 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--shred",
         nargs="+",
         metavar="PATH",
-        help="强力粉碎指定文件或目录",
+        help="强力粉碎指定文件或目录（CLI 模式）",
+    )
+    parser.add_argument(
+        "--shred-gui",
+        nargs="+",
+        metavar="PATH",
+        help="打开桌面界面并预加载指定文件或目录到强力粉碎机（用于右键菜单集成）",
     )
     parser.add_argument(
         "--method",
         choices=[m.value for m in WipeMethod],
         default=WipeMethod.ZERO.value,
-        help="覆写算法：zero (单轮清零) | random (单轮随机) | dod3 (三轮)",
+        help="覆写算法：zero | random | dod3 | schneier7",
+    )
+    parser.add_argument(
+        "--report",
+        metavar="FILE",
+        help="将审计体检或 CLI 擦除结果导出为防篡改证书（支持 .html / .md / .json）",
     )
     parser.add_argument(
         "--yes",
@@ -43,17 +55,42 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _run_audit_cli() -> int:
+def _export_cli_report(report: ErasureReport, out_path: str, drives) -> None:
+    ext = Path(out_path).suffix.lower()
+    if ext == ".json":
+        saved = report.export_json(out_path, drives)
+    elif ext == ".md":
+        saved = report.export_markdown(out_path, drives)
+    else:
+        saved = report.export_html(out_path, drives)
+    print(f"已导出防篡改审计证书: {saved}")
+
+
+def _run_audit_cli(report_path: str | None = None) -> int:
+    drives = list_drives(include_removable=True)
     print(f"=== {__app_name__} v{__version__} 换机体检报告 ===\n")
     print("[磁盘分区检测]")
-    for d in list_drives(include_removable=True):
+    for d in drives:
+        hw = f"{d.disk_model}" + (f" SN:{d.serial_number}" if d.serial_number != "Unknown" else "")
         print(
-            f"  {d.letter}: ({d.label}) | {d.summary_tag} | "
+            f"  {d.letter}: ({d.label}) | {d.summary_tag} | {hw} | "
             f"可用 {format_bytes(d.free_bytes)} / 总计 {format_bytes(d.total_bytes)} | BitLocker: {d.bitlocker_status}"
         )
     print("\n[防恢复安全审计]")
-    for item in run_presale_audit():
+    audit_items = run_presale_audit()
+    for item in audit_items:
         print(f"  [{item.status}] {item.title}: {item.detail}")
+    if report_path:
+        rep = ErasureReport()
+        rep.add_entry(
+            category="整机换机体检",
+            target="本机全部固定分区",
+            method="只读安全审计",
+            success=all(it.status == "OK" for it in audit_items),
+            summary="CLI 换机防恢复体检快照",
+            details=[f"[{it.status}] {it.title}: {it.detail}" for it in audit_items],
+        )
+        _export_cli_report(rep, report_path, drives)
     return 0
 
 
@@ -61,14 +98,15 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv if argv is not None else sys.argv[1:])
 
     if args.audit:
-        return _run_audit_cli()
+        return _run_audit_cli(args.report)
 
     if args.wipe_free:
         if not args.yes:
             print("安全拦截：CLI 空闲空间擦除必须附加 --yes 参数确认。")
             return 2
         target = Path(args.wipe_free)
-        drives = {d.letter: d for d in list_drives(include_removable=True)}
+        drives_list = list_drives(include_removable=True)
+        drives = {d.letter: d for d in drives_list}
         letter = str(target).rstrip(":\\").upper()
         drv = drives.get(letter)
         res = wipe_free_space(
@@ -82,6 +120,19 @@ def main(argv: list[str] | None = None) -> int:
             print(" -", det)
         for err in res.errors:
             print(" [WARN]", err)
+        if args.report:
+            rep = ErasureReport()
+            rep.add_entry(
+                category="空闲空间防恢复擦除",
+                target=str(target),
+                method=args.method,
+                success=res.success,
+                bytes_processed=res.bytes_processed,
+                verified=res.verified,
+                summary=res.summary,
+                details=res.details,
+            )
+            _export_cli_report(rep, args.report, drives_list)
         return 0 if res.success else 1
 
     if args.shred:
@@ -96,7 +147,8 @@ def main(argv: list[str] | None = None) -> int:
 
     from cleanslate.ui.app import launch_gui
 
-    launch_gui()
+    shred_gui_paths = [Path(p) for p in args.shred_gui] if args.shred_gui else None
+    launch_gui(initial_shred_paths=shred_gui_paths)
     return 0
 
 
